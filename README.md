@@ -30,10 +30,12 @@ Two ways in, same commands behind both:
 - **Persistent keyboard** under the input field — deliberately only the five things worth a tap:
   `📁 Projects · 🗂 Sessions · ✨ New · ⏹ Stop`, plus a single gauge row `📊 3% · 12k/400k`. The gauge
   is the session's context; tapping it opens `/status`, where the numbers are always current.
-  Telegram can only attach a keyboard to a message, and deleting that message takes the keyboard
-  with it, so the bot never sends a throwaway message just to refresh the label: every message it
-  sends carries the keyboard, and the gauge label is whatever the session looked like at that
-  moment. `/menu off` hides the whole thing, remembered across restarts.
+  Telegram ties a reply keyboard to the message that carried it: delete that message and the
+  keyboard goes, and the message itself can never be edited again. So the bot sends no throwaway
+  refresh message — the keyboard rides on the ordinary messages it sends, and the live bubbles and
+  approvals go out bare so they stay editable. The label is therefore as fresh as the last ordinary
+  message; `/status` always has the exact numbers. `/menu off` hides the whole thing, remembered
+  across restarts.
 - **☰ command menu** — all 15 commands with descriptions, registered through `setMyCommands` at
   startup, so `/` autocompletes.
 

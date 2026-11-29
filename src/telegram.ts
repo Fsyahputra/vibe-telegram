@@ -104,6 +104,11 @@ export class Telegram {
     return json.result as T;
   }
 
+  /**
+   * `reply` attaches the persistent keyboard. Telegram then refuses every later edit of that
+   * message ("message can't be edited"), so only messages that are never edited may carry it;
+   * streaming bubbles and approvals go out without it.
+   */
   async sendMessage(
     chatId: number,
     html: string,

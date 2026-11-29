@@ -84,7 +84,7 @@ const pool = new ProjectPool({
   // looking at that project. Everything else is silent until it reports a summary or needs
   // an approval.
   ports: (cwd) => ({
-    send: (html, keyboard) => sendPlain(chatId!, html, keyboard),
+    send: (html, keyboard) => sendEditable(chatId!, html, keyboard),
     edit: (id, html, keyboard) => tg.editMessage(chatId!, id, html, keyboard),
     editMarkup: (id, keyboard, html) => tg.editMarkup(chatId!, id, keyboard, html),
     streamIntervalMs: app.streamIntervalMs,
@@ -643,7 +643,7 @@ async function sendPath(cid: number, arg: string): Promise<void> {
 // ---------------------------------------------------------------- commands
 
 /**
- * Every plain message carries the persistent keyboard. Telegram attaches a reply keyboard to a
+ * Every finished message carries the persistent keyboard. Telegram attaches a reply keyboard to a
  * message, and deleting that message takes the keyboard with it — which is why sending a throwaway
  * `·` and deleting it made the buttons flicker. Riding on real messages keeps them there.
  */
@@ -652,6 +652,15 @@ function sendPlain(cid: number, html: string, keyboard?: Keyboard): Promise<numb
   // The keyboard arrived with this message, so the chat has one: no need to push it again.
   if (reply) menuShown.add(String(cid));
   return tg.sendMessage(cid, html, keyboard, reply);
+}
+
+/**
+ * A message the bot will edit afterwards — a live bubble, an approval, a question, a notice.
+ * Telegram refuses to edit a message that carried a reply keyboard ("message can't be edited"),
+ * so these are the one kind of message that must go out bare.
+ */
+function sendEditable(cid: number, html: string, keyboard?: Keyboard): Promise<number> {
+  return tg.sendMessage(cid, html, keyboard);
 }
 
 /** The keyboard to attach, or nothing while the menu is hidden for this chat. */
@@ -1042,7 +1051,7 @@ async function openSession(s: SessionSummary) {
   const cwd = s.cwd || current?.cwd;
   if (!cwd) return void (await sendPlain(cid, 'This session has no directory.'));
 
-  const notice = await sendPlain(cid, `⏳ restoring <i>${esc(s.title ?? s.sessionId)}</i>…`);
+  const notice = await sendEditable(cid, `⏳ restoring <i>${esc(s.title ?? s.sessionId)}</i>…`);
   const previous = current;
   const session = current?.cwd === cwd ? current : await pool.open(cwd);
   // A turn is running in this project: go back to it rather than yanking the session away.
