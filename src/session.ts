@@ -29,6 +29,10 @@ export class CallbackRegistry {
   }
 }
 
+export type ReplayMessage = { role: 'user' | 'agent'; text: string };
+export type Replay = { title?: string; messages: ReplayMessage[] };
+export type SessionSummary = { sessionId: string; cwd: string; title?: string; updatedAt?: string };
+
 export type SessionPorts = {
   send(html: string, keyboard?: Keyboard): Promise<number>;
   edit(messageId: number, html: string, keyboard?: Keyboard): Promise<void>;
@@ -43,6 +47,10 @@ export class VibeSession {
   modes: { current: string; available: Mode[] } = { current: '', available: [] };
   usage: Usage = { used: 0, size: 0 };
   busy = false;
+  /** `trusted`, `untrusted`, … as reported by Vibe for this workspace. */
+  trust: string | null = null;
+  /** Vibe's `workspace_trust.details`: set only when a trust decision can be made. */
+  trustDetails: unknown = null;
 
   private draft = '';
   private tools: string[] = [];
@@ -51,9 +59,11 @@ export class VibeSession {
   private liveId: number | null = null;
   private lastFlush = 0;
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  private replaying = false;
+  private replayBuffer: Replay | null = null;
 
   private bin: string;
-  private cwd: string;
+  cwd: string;
   private ports: SessionPorts;
   private registry: CallbackRegistry;
   private log: (line: string) => void;
@@ -80,10 +90,12 @@ export class VibeSession {
       onLog: this.log,
     });
     await this.acp.initialize();
-    await this.newSession();
   }
 
   async newSession(): Promise<void> {
+    if (this.sessionId && this.acp.opened.has(this.sessionId)) {
+      await this.acp.closeSession(this.sessionId).catch(() => undefined);
+    }
     const res = await this.acp.newSession(this.cwd);
     this.sessionId = res.sessionId as string;
     this.applyConfigOptions(res.configOptions ?? []);
@@ -93,13 +105,85 @@ export class VibeSession {
         available: (res.modes.availableModes ?? []).map((m: any) => ({ id: m.id, name: m.name, description: m.description })),
       };
     }
-    this.log(`session ${this.sessionId} ready in ${this.cwd}`);
+    this.setTrust(res._meta?.workspace_trust);
+    this.log(`session ${this.sessionId} ready in ${this.cwd} (trust: ${this.trust ?? 'unknown'})`);
   }
 
   private applyConfigOptions(options: any[]) {
     for (const o of options) {
       if (o.type === 'select') this.configs.set(o.id, { id: o.id, name: o.name, currentValue: o.currentValue, options: o.options ?? [] });
     }
+  }
+
+  /** Open a saved session, swallowing the history replay into a compact transcript. */
+  async resume(sessionId: string): Promise<Replay> {
+    if (this.acp.opened.has(sessionId)) {
+      // Already open in this process: switching is free, and Vibe refuses a second open.
+      this.sessionId = sessionId;
+      return { messages: [] };
+    }
+    if (this.sessionId && this.acp.opened.has(this.sessionId)) {
+      // Free the previous session in this process before loading another.
+      await this.acp.closeSession(this.sessionId).catch(() => undefined);
+    }
+    this.replayBuffer = { messages: [] };
+    this.replaying = true;
+    try {
+      this.sessionId = sessionId;
+      const res = await this.acp.loadSession(this.cwd, sessionId);
+      if (res?.configOptions) this.applyConfigOptions(res.configOptions);
+      if (res?.modes) {
+        this.modes = {
+          current: res.modes.currentModeId,
+          available: (res.modes.availableModes ?? []).map((m: any) => ({ id: m.id, name: m.name, description: m.description })),
+        };
+      }
+      this.setTrust(res?._meta?.workspace_trust);
+      return this.replayBuffer;
+    } finally {
+      this.replaying = false;
+      this.replayBuffer = null;
+    }
+  }
+
+  async listSessions(cwd?: string): Promise<SessionSummary[]> {
+    const res = await this.acp.listSessions(cwd);
+    return (res?.sessions ?? []).map((s: any) => ({
+      sessionId: s.sessionId,
+      cwd: s.cwd ?? '',
+      title: s.title ?? undefined,
+      updatedAt: s.updatedAt ?? undefined,
+    }));
+  }
+
+  private setTrust(meta: any) {
+    if (!meta) return;
+    if (meta.status) this.trust = String(meta.status);
+    this.trustDetails = meta.details ?? null;
+  }
+
+  /** The decisions Vibe advertises for this folder, e.g. ["trust_cwd","decline"]. */
+  trustDecisions(): string[] {
+    const d = this.trustDetails as { availableDecisions?: unknown } | null;
+    const list = Array.isArray(d?.availableDecisions) ? (d!.availableDecisions as unknown[]) : [];
+    return list.map(String);
+  }
+
+  /** True when Vibe actually offers a trust decision for this folder. */
+  canDecideTrust(): boolean {
+    return this.trust !== 'trusted' && this.trustDetails != null;
+  }
+
+  /** Ask Vibe to remember a trust decision for this workspace (persistent write). */
+  async decideTrust(decision: string): Promise<string | null> {
+    const res = await this.acp.ext('trust/decision', {
+      sessionId: this.sessionId,
+      cwd: this.cwd,
+      decision,
+    });
+    this.trust = res?.trust_status ?? this.trust;
+    this.trustDetails = res?.details ?? null;
+    return this.trust;
   }
 
   /** Current value of a config option, e.g. "model", "thinking", "agent". */
@@ -163,7 +247,42 @@ export class VibeSession {
     if (this.sessionId) this.acp.cancel(this.sessionId);
   }
 
+  /** Terminate the agent process; the saved session id stays valid on disk. */
+  kill(): void {
+    try {
+      this.acp.kill();
+    } catch {
+      /* already gone */
+    }
+  }
+
+  /** Terminate and wait, so the process releases its session leases before we reuse them. */
+  async killAndWait(): Promise<void> {
+    try {
+      this.acp.kill();
+      await this.acp.waitForExit();
+    } catch {
+      /* already gone */
+    }
+  }
+
   private onUpdate(u: SessionUpdate) {
+    if (this.replaying && this.replayBuffer) {
+      if (u.sessionUpdate === 'session_info_update') {
+        this.replayBuffer.title = u.title ?? this.replayBuffer.title;
+        return;
+      }
+      if (u.sessionUpdate === 'user_message_chunk' || u.sessionUpdate === 'agent_message_chunk') {
+        const text = u.content?.type === 'text' ? String(u.content.text ?? '') : '';
+        const role = u.sessionUpdate === 'user_message_chunk' ? 'user' : 'agent';
+        if (!text) return;
+        const last = this.replayBuffer.messages.at(-1);
+        if (last && last.role === role) last.text += text;
+        else this.replayBuffer.messages.push({ role, text });
+        return;
+      }
+      return;
+    }
     switch (u.sessionUpdate) {
       case 'agent_message_chunk': {
         const c = u.content;

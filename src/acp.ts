@@ -29,6 +29,8 @@ export class Acp {
   private buf = '';
   private nextId = 1;
   private pending = new Map<number, Pending>();
+  /** Session ids this process currently has open (Vibe refuses a second open of the same id). */
+  readonly opened = new Set<string>();
 
   private handlers: AcpHandlers;
 
@@ -146,7 +148,38 @@ export class Acp {
   }
 
   async newSession(cwd: string) {
-    return this.request('session/new', { cwd, mcpServers: [] });
+    const res = await this.request('session/new', { cwd, mcpServers: [] });
+    if (res?.sessionId) this.opened.add(String(res.sessionId));
+    return res;
+  }
+
+  async loadSession(cwd: string, sessionId: string) {
+    const res = await this.request('session/load', { cwd, sessionId, mcpServers: [] });
+    this.opened.add(sessionId);
+    return res;
+  }
+
+  async closeSession(sessionId: string) {
+    this.opened.delete(sessionId);
+    return this.request('session/close', { sessionId });
+  }
+
+  async listSessions(cwd?: string) {
+    return this.request('session/list', cwd ? { cwd } : {});
+  }
+
+  async deleteSession(sessionId: string) {
+    return this.request('session/delete', { sessionId });
+  }
+
+  async setTitle(sessionId: string, title: string) {
+    return this.request('session/set_title', { sessionId, title });
+  }
+
+  /** Vibe's own ACP extensions, e.g. `trust/status`, `trust/decision`.
+   * On the wire they are `_<name>` (the router strips the leading underscore). */
+  async ext<T = any>(method: string, params: Json): Promise<T> {
+    return this.request<T>(`_${method}`, params);
   }
 
   async setConfigOption(sessionId: string, configId: string, value: string) {
@@ -167,5 +200,17 @@ export class Acp {
 
   kill() {
     this.proc.kill('SIGTERM');
+  }
+
+  /** Resolve once the agent process is gone, so its session leases are released. */
+  waitForExit(timeoutMs = 3000): Promise<void> {
+    if (this.proc.exitCode !== null || this.proc.signalCode !== null) return Promise.resolve();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(), timeoutMs);
+      this.proc.once('exit', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
   }
 }

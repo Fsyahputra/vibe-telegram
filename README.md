@@ -6,6 +6,27 @@ Send a prompt from your phone; the agent runs on your own machine, in your own r
 own Vibe sign-in. No ports opened, no public URL, no API keys copied: the bot talks to
 Telegram's Bot API (long polling) and to `vibe-acp` over stdio.
 
+## Projects and sessions
+
+A **project** is a directory inside `PROJECTS_ROOT` (default `~/vibe-project`); nothing outside it
+can be selected. A **session** is a saved conversation belonging to one project.
+
+| Command | Effect |
+|---|---|
+| `/projects` | list project folders, page through them, `🆕 New project` (creates the folder) |
+| `/cd <path>` | same, by path (must be inside the root) |
+| `/sessions` | saved conversations of the current project, newest first |
+| `/sessions all` | the same across every project inside the root |
+| `/new` | fresh conversation in the current project |
+| `/trust` | re-open the trust prompt for a folder Vibe does not trust yet |
+
+Switching to a project that has no live process shows its sessions first, with `🆕 New session` at
+the top — you are never dropped into a 200-message context by accident. Opening a saved session
+replays its whole history internally and posts only a short recap (last `RESUME_TAIL` messages).
+
+Each project keeps its own agent process (model, mode, thinking are per process). `MAX_PROJECTS`
+caps how many stay live; `IDLE_TIMEOUT_MIN` stops the rest.
+
 ## Features (the deliberate minimum)
 
 | Feature | How |
@@ -20,6 +41,8 @@ Telegram's Bot API (long polling) and to `vibe-acp` over stdio.
 | **Plan mode** | `/plan` — swaps to the read-only agent profile (`plan-readonly`) |
 | **Context gauge** | `/context`, plus a footer under every answer: `ctx 12k/400k (3%) · mode · model · thinking` |
 | New conversation / cancel | `/new`, `/stop` |
+| Projects | `/projects`, `/cd` — folders inside `PROJECTS_ROOT` only |
+| Sessions | `/sessions [all]`, resume with recap |
 
 Not implemented on purpose: file attachments, voice, session browsing, revert/fork, scheduled
 tasks, multi-user. Add them only when the minimal version feels limiting.
@@ -98,6 +121,7 @@ npm run typecheck                 # tsc --noEmit
 node scripts/probe.ts ~/porto     # handshake: prints real session/new + configOptions
 node scripts/smoke.ts ~/porto     # one real turn, no Telegram (small token cost)
 node scripts/smoke-permission.ts ~/porto   # approval path, presses the button itself
+node scripts/smoke-projects.ts    # pool reuse, session listing, resume/lease, trust
 ```
 
 ## ACP surface Vibe actually offers (verified against `vibe-acp` 3.1.5)
@@ -113,8 +137,18 @@ Agent→client: `session/update` (incl. `usage_update.used/.size`), `session/req
 
 ## Roadmap (when it starts to hurt)
 
-1. `/sessions` + resume via `session/list` and `session/load`.
-2. Queued prompts while a turn runs (Vibe steers them into the running turn).
+1. Queued prompts while a turn runs (Vibe steers them into the running turn).
+2. Rename / delete / fork from `/sessions` (`session/set_title`, `session/delete`, `session/fork`).
 3. Photo/text-file attachments (`promptCapabilities.image` is already advertised).
-4. `/models`-style paging once the model list grows.
+4. `/model` paging once the model list grows.
 5. Voice: transcribe on the bot side, then send text (Vibe's own dictation is app-server only).
+
+## Gotchas found in practice
+
+- **A session has a lease.** Loading one that another `vibe-acp` process (or a terminal CLI) holds
+  fails with `Session is already open`. The bot reports it instead of pretending; close the other
+  client first. Stopping a process is awaited (`killAndWait`) so the lease is released before reuse.
+- **Trust is only offered where it means something.** Vibe exposes decisions (`trust_cwd`,
+  `trust_repo`, `decline`) only for folders that carry project config (`AGENTS.md`, `.vibe/`).
+  A plain folder has nothing to trust, so the bot stays quiet.
+- **`session/load` replays everything.** Never render the replay as chat; collect it into the recap.
