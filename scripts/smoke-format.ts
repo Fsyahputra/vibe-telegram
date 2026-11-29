@@ -3,6 +3,7 @@
 // Run: node scripts/smoke-format.ts
 import assert from 'node:assert/strict';
 import { CallbackRegistry, VibeSession } from '../src/session.ts';
+import { clamp } from '../src/telegram.ts';
 
 const session = new VibeSession(
   'vibe-acp',
@@ -144,5 +145,15 @@ const render = (draft: string): string => {
   assert.equal(render('sebelum\n---\nsesudah'), 'sebelum\n<i>──────────</i>\nsesudah');
 }
 
-console.log('formatter: tables, inline code, bold, headings, links, italics, bullets, quotes: ok');
+// ---------------------------------------------------------------- 15. truncation keeps the markup valid
+{
+  const long = `${'<b>a</b>'.repeat(700)}`;
+  const cut = clamp(long);
+  assert.ok(cut.length <= 4000, 'the message stays under the Telegram limit');
+  assert.match(cut, /…truncated/);
+  assert.equal((cut.match(/<b>/g) ?? []).length, (cut.match(/<\/b>/g) ?? []).length, 'no tag is left open');
+  assert.doesNotMatch(cut.replace(/<[^>]+>/g, ''), /&[a-z]*$/, 'no entity is cut in half');
+}
+
+console.log('formatter: tables, inline code, bold, headings, links, italics, bullets, quotes, clamp: ok');
 process.exit(0);

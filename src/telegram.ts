@@ -126,30 +126,6 @@ export class Telegram {
     return msg.message_id;
   }
 
-  /** Show (or refresh) the persistent keyboard, attached to one message. */
-  async sendWithReply(chatId: number, html: string, rows: ReplyKeyboard, opts: ReplyKeyboardOptions = {}): Promise<number> {
-    return this.sendMessage(chatId, html, undefined, { rows, ...opts });
-  }
-
-  /**
-   * Swap the persistent keyboard in place. Telegram only accepts a keyboard attached to a
-   * message, so this sends a silent one-line placeholder and deletes it again — the keyboard
-   * outlives the message it arrived with, so nothing stays in the chat.
-   */
-  async refreshReplyKeyboard(chatId: number, rows: ReplyKeyboard, opts: ReplyKeyboardOptions = {}): Promise<void> {
-    const id = await this.sendWithReply(chatId, '·', rows, { ...opts, silent: true });
-    await new Promise((r) => setTimeout(r, 400));
-    await this.deleteMessage(chatId, id);
-  }
-
-  async deleteMessage(chatId: number, messageId: number): Promise<void> {
-    try {
-      await this.call('deleteMessage', { chat_id: chatId, message_id: messageId });
-    } catch {
-      /* already gone, or too old for the bot to delete */
-    }
-  }
-
   /** React to a message with one emoji; `null` clears the reaction. */
   async react(chatId: number, messageId: number, emoji: string | null): Promise<void> {
     await this.call('setMessageReaction', {
@@ -290,8 +266,18 @@ export class Telegram {
 }
 
 const MAX = 4000;
-function clamp(html: string): string {
-  return html.length <= MAX ? html : html.slice(0, MAX - 20) + '\n\n<i>…truncated</i>';
+
+/**
+ * Telegram hard-limits a message to 4096 characters and rejects the whole call when the markup is
+ * malformed — which silently loses a message *and* its buttons. So the cut lands on a tag boundary,
+ * never in the middle of `<b>` or `&amp;`.
+ */
+export function clamp(html: string): string {
+  if (html.length <= MAX) return html;
+  let cut = MAX - 40;
+  if (html.lastIndexOf('<', cut) > html.lastIndexOf('>', cut)) cut = html.lastIndexOf('<', cut);
+  if (html.lastIndexOf('&', cut) > html.lastIndexOf(';', cut)) cut = html.lastIndexOf('&', cut);
+  return `${html.slice(0, cut)}\n\n<i>…truncated</i>`;
 }
 
 export function esc(text: string): string {

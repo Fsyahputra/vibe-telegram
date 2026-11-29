@@ -61,8 +61,6 @@ export const config = {
   resumeTail: num('RESUME_TAIL', 6),
   /** How often the live message is edited while a turn streams, in ms. */
   streamIntervalMs: num('STREAM_INTERVAL_MS', 1500),
-  /** How often the context gauge on the persistent button is refreshed (seconds). */
-  menuRefreshSec: num('MENU_REFRESH_SEC', 60),
   /** Where a project keeps files received from Telegram, relative to the project. */
   projectInbox: optional('PROJECT_INBOX') ?? '.telegram/inbox',
   /** Telegram itself refuses bot downloads above 20 MB. */

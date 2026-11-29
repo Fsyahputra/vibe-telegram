@@ -2,7 +2,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { config as app } from './config.ts';
-import { Telegram, esc, type Keyboard, type ReplyKeyboard, type TgFileRef, type TgUpdate, type TgUpload } from './telegram.ts';
+import {
+  Telegram,
+  esc,
+  type Keyboard,
+  type ReplyKeyboard,
+  type ReplyKeyboardOptions,
+  type TgFileRef,
+  type TgUpdate,
+  type TgUpload,
+} from './telegram.ts';
 import { sttEnabled, transcribe } from './stt.ts';
 import {
   AUTO_SEND_IGNORE,
@@ -75,7 +84,7 @@ const pool = new ProjectPool({
   // looking at that project. Everything else is silent until it reports a summary or needs
   // an approval.
   ports: (cwd) => ({
-    send: (html, keyboard) => tg.sendMessage(chatId!, html, keyboard),
+    send: (html, keyboard) => sendPlain(chatId!, html, keyboard),
     edit: (id, html, keyboard) => tg.editMessage(chatId!, id, html, keyboard),
     editMarkup: (id, keyboard, html) => tg.editMarkup(chatId!, id, keyboard, html),
     streamIntervalMs: app.streamIntervalMs,
@@ -208,9 +217,6 @@ async function main() {
   // A restart in the middle of a turn leaves the chat without an answer: report it unprompted.
   if (bootChat) await reportInterruptedTurn(bootChat);
 
-  // The gauge button refreshes on its own, even when no turn is running.
-  setInterval(() => void refreshGauge(), app.menuRefreshSec * 1000);
-
   for await (const update of tg.poll(ac.signal)) {
     try {
       if (update.callback_query) await onCallback(update.callback_query);
@@ -218,7 +224,7 @@ async function main() {
       else if (update.message) await onMessage(update.message);
     } catch (e: any) {
       log(`update failed: ${e.stack ?? e.message}`);
-      if (chatId) await tg.sendMessage(chatId, `⚠️ ${esc(e.message)}`).catch(() => {});
+      if (chatId) await sendPlain(chatId, `⚠️ ${esc(e.message)}`).catch(() => {});
     }
   }
 }
@@ -233,7 +239,7 @@ function allowedChat(): number | null {
 async function onMessage(msg: TgMessage) {
   const userId = msg.from?.id;
   if (!userId || !app.allowedUserIds.includes(String(userId))) {
-    await tg.sendMessage(msg.chat.id, `Not allowed. Your Telegram user id is <code>${userId ?? 'unknown'}</code>.`);
+    await sendPlain(msg.chat.id, `Not allowed. Your Telegram user id is <code>${userId ?? 'unknown'}</code>.`);
     return;
   }
   chatId = msg.chat.id;
@@ -288,18 +294,18 @@ async function onMessage(msg: TgMessage) {
   }
 
   if (!current) {
-    await tg.sendMessage(chatId, 'Pick a project first 👇');
+    await sendPlain(chatId, 'Pick a project first 👇');
     await projectMenu(0);
     return;
   }
   if (current.busy) {
     if (!current.isAlive()) return void (await dropDeadAgent(current, current.deadReason() ?? 'agent gone'));
-    await tg.sendMessage(chatId, '⏳ Still working in this project. Send /stop to cancel.' + runningHint());
+    await sendPlain(chatId, '⏳ Still working in this project. Send /stop to cancel.' + runningHint());
     return;
   }
   if (!current.isAlive()) return void (await dropDeadAgent(current, current.deadReason() ?? 'agent gone'));
   if (!current.sessionId) {
-    await tg.sendMessage(chatId, 'No session in this project yet 👇');
+    await sendPlain(chatId, 'No session in this project yet 👇');
     await sessionMenu(undefined, 0);
     return;
   }
@@ -310,7 +316,7 @@ async function onMessage(msg: TgMessage) {
     try {
       input = await buildPromptFromMedia(media, text);
     } catch (e: any) {
-      await tg.sendMessage(chatId!, `⚠️ ${esc(e.message)}`);
+      await sendPlain(chatId!, `⚠️ ${esc(e.message)}`);
       return;
     }
     if (!input) return;
@@ -348,12 +354,12 @@ async function runTurn(session: VibeSession, input: PromptInput | string, msg: T
       await dropDeadAgent(session, e.message);
     } else if (/session is already open|a turn is already running/i.test(e.message)) {
       // The session is held by another Vibe client (a terminal, for example).
-      await tg.sendMessage(
+      await sendPlain(
         cid,
         `🔒 ${esc(e.message)}\nThat session is busy in another Vibe client. Send /new to start a fresh one here.`,
       );
     } else {
-      await tg.sendMessage(cid, `⚠️ ${esc(e.message)}`);
+      await sendPlain(cid, `⚠️ ${esc(e.message)}`);
     }
   } finally {
     clearInterval(typing);
@@ -370,8 +376,6 @@ async function runTurn(session: VibeSession, input: PromptInput | string, msg: T
       // Files the agent wrote go out after the turn, never in the middle of the stream.
       await autoSendFiles(cid, session.cwd, touched).catch((e: Error) => log(`autosend failed: ${e.message}`));
     }
-    // The gauge on the button only moves when a turn ends, so push it then.
-    await refreshGauge();
   }
 }
 
@@ -519,7 +523,7 @@ async function buildPromptFromMedia(media: MediaRef, caption: string): Promise<P
     how = 'linked — open it in the workspace';
   }
 
-  await tg.sendMessage(cid, `📎 <code>${esc(rel)}</code> · ${sizeLabel(bytes.length)} · ${esc(how)}`);
+  await sendPlain(cid, `📎 <code>${esc(rel)}</code> · ${sizeLabel(bytes.length)} · ${esc(how)}`);
   const body = [caption, `[attached: ${rel}]`].filter(Boolean).join('\n\n');
   return { text: body, attachments };
 }
@@ -535,11 +539,11 @@ async function voicePrompt(media: MediaRef, caption: string): Promise<PromptInpu
     ffmpegBin: app.ffmpegBin,
   };
   if (!sttEnabled(stt)) {
-    await tg.sendMessage(cid, '🎙 Voice notes are off: set <code>MISTRAL_API_KEY</code> in <code>.env</code> and restart.');
+    await sendPlain(cid, '🎙 Voice notes are off: set <code>MISTRAL_API_KEY</code> in <code>.env</code> and restart.');
     return null;
   }
   if (media.file.duration && media.file.duration > app.sttMaxSec) {
-    await tg.sendMessage(cid, `🎙 Too long: ${media.file.duration}s (limit ${app.sttMaxSec}s).`);
+    await sendPlain(cid, `🎙 Too long: ${media.file.duration}s (limit ${app.sttMaxSec}s).`);
     return null;
   }
 
@@ -548,11 +552,11 @@ async function voicePrompt(media: MediaRef, caption: string): Promise<PromptInpu
   try {
     text = await transcribe(bytes, media.kind === 'voice' ? 'voice.oga' : safeName(media.name), stt);
   } catch (e: any) {
-    await tg.sendMessage(cid, `🎙 ${esc(e.message)}`);
+    await sendPlain(cid, `🎙 ${esc(e.message)}`);
     return null;
   }
   if (!text) {
-    await tg.sendMessage(cid, '🎙 Nothing was heard in that recording.');
+    await sendPlain(cid, '🎙 Nothing was heard in that recording.');
     return null;
   }
 
@@ -562,7 +566,7 @@ async function voicePrompt(media: MediaRef, caption: string): Promise<PromptInpu
     const abs = saveToInbox(project, safeName(media.name, '.m4a'), bytes);
     extra.push(`[attached: ${path.relative(project, abs)}]`);
   }
-  await tg.sendMessage(cid, `🎙 ${esc(text)}`);
+  await sendPlain(cid, `🎙 ${esc(text)}`);
   if (!app.sttAutoPrompt) return null;
   return { text: [caption, text, ...extra].filter(Boolean).join('\n\n') };
 }
@@ -612,59 +616,60 @@ async function autoSendFiles(cid: number, project: string, files: string[]): Pro
 
 /** `/send <path>`: resolve inside the project, refuse anything outside the root. */
 async function sendPath(cid: number, arg: string): Promise<void> {
-  if (!current) return void (await tg.sendMessage(cid, 'No project open. Use /projects first.'));
+  if (!current) return void (await sendPlain(cid, 'No project open. Use /projects first.'));
   const raw = arg.trim();
-  if (!raw) return void (await tg.sendMessage(cid, 'Usage: <code>/send &lt;path&gt;</code>'));
+  if (!raw) return void (await sendPlain(cid, 'Usage: <code>/send &lt;path&gt;</code>'));
   const abs = path.resolve(current.cwd, raw);
   if (!insideRoot(abs)) {
-    return void (await tg.sendMessage(cid, `Refused: <code>${esc(abs)}</code> is outside\n<code>${esc(app.projectsRoot)}</code>`));
+    return void (await sendPlain(cid, `Refused: <code>${esc(abs)}</code> is outside\n<code>${esc(app.projectsRoot)}</code>`));
   }
   let stat: fs.Stats;
   try {
     stat = fs.statSync(abs);
   } catch {
-    return void (await tg.sendMessage(cid, `Not found: <code>${esc(abs)}</code>`));
+    return void (await sendPlain(cid, `Not found: <code>${esc(abs)}</code>`));
   }
-  if (!stat.isFile()) return void (await tg.sendMessage(cid, `<code>${esc(abs)}</code> is not a file.`));
+  if (!stat.isFile()) return void (await sendPlain(cid, `<code>${esc(abs)}</code> is not a file.`));
   if (stat.size > app.sendMaxMb * MB) {
-    return void (await tg.sendMessage(cid, `Too big: ${sizeLabel(stat.size)} (limit ${app.sendMaxMb} MB).`));
+    return void (await sendPlain(cid, `Too big: ${sizeLabel(stat.size)} (limit ${app.sendMaxMb} MB).`));
   }
   try {
     await sendLocalFile(cid, current.cwd, abs);
   } catch (e: any) {
-    await tg.sendMessage(cid, `⚠️ ${esc(e.message)}`);
+    await sendPlain(cid, `⚠️ ${esc(e.message)}`);
   }
 }
 
 // ---------------------------------------------------------------- commands
 
+/**
+ * Every plain message carries the persistent keyboard. Telegram attaches a reply keyboard to a
+ * message, and deleting that message takes the keyboard with it — which is why sending a throwaway
+ * `·` and deleting it made the buttons flicker. Riding on real messages keeps them there.
+ */
+function sendPlain(cid: number, html: string, keyboard?: Keyboard): Promise<number> {
+  const reply = replyKeyboardFor(cid);
+  // The keyboard arrived with this message, so the chat has one: no need to push it again.
+  if (reply) menuShown.add(String(cid));
+  return tg.sendMessage(cid, html, keyboard, reply);
+}
+
+/** The keyboard to attach, or nothing while the menu is hidden for this chat. */
+function replyKeyboardFor(cid: number): (ReplyKeyboardOptions & { rows: ReplyKeyboard }) | undefined {
+  if (menuHiddenFor(cid)) return undefined;
+  return { rows: menuRows(), placeholder: PLACEHOLDER };
+}
+
 async function showMenu(cid: number, html: string): Promise<void> {
   menuShown.add(String(cid));
   if (menuHiddenFor(cid)) state.patch(cid, { menuHidden: false });
-  pushedGauge = gaugeLabel();
-  await tg
-    .sendWithReply(cid, html, menuRows(), { placeholder: PLACEHOLDER })
-    .catch((e: Error) => log(`menu failed: ${e.message}`));
+  await sendPlain(cid, html).catch((e: Error) => log(`menu failed: ${e.message}`));
 }
 
 async function hideMenu(cid: number): Promise<void> {
   state.patch(cid, { menuHidden: true });
   menuShown.delete(String(cid));
   await tg.hideReplyKeyboard(cid, '⌨️ Menu hidden. /menu brings it back.').catch(() => undefined);
-}
-
-/** The gauge label currently sitting under the input field, so we only push real changes. */
-let pushedGauge = '';
-
-/** Redraw the gauge button if its label changed. Silent: it leaves no message behind. */
-async function refreshGauge(cid: number | null = chatId): Promise<void> {
-  if (!cid || !menuShown.has(String(cid)) || menuHiddenFor(cid)) return;
-  const label = gaugeLabel();
-  if (label === pushedGauge) return;
-  pushedGauge = label;
-  await tg
-    .refreshReplyKeyboard(cid, menuRows(), { placeholder: PLACEHOLDER })
-    .catch((e: Error) => log(`gauge refresh failed: ${e.message}`));
 }
 
 async function onCommand(cmd: string, arg: string) {
@@ -674,7 +679,7 @@ async function onCommand(cmd: string, arg: string) {
   switch (cmd) {
     case '/start':
     case '/help':
-      if (menuHiddenFor(cid)) return void (await tg.sendMessage(cid, HELP));
+      if (menuHiddenFor(cid)) return void (await sendPlain(cid, HELP));
       return void (await showMenu(cid, HELP));
 
     case '/menu':
@@ -706,21 +711,21 @@ async function onCommand(cmd: string, arg: string) {
       // `/stop all` and `/stop <project>` exist because a turn you cannot see is still a turn.
       if (arg === 'all') return void (await stopTurns(cid, runningSessions()));
       const named = arg ? runningSessions().filter((s) => path.basename(s.cwd) === arg) : [];
-      if (arg && !named.length) return void (await tg.sendMessage(cid, `🛑 Nothing running in <b>${esc(arg)}</b>.`));
+      if (arg && !named.length) return void (await sendPlain(cid, `🛑 Nothing running in <b>${esc(arg)}</b>.`));
       if (!arg) {
-        if (!current) return void (await tg.sendMessage(cid, '🛑 Nothing is running.' + runningHint()));
+        if (!current) return void (await sendPlain(cid, '🛑 Nothing is running.' + runningHint()));
         if (!current.isAlive()) return void (await dropDeadAgent(current, current.deadReason() ?? 'agent gone'));
       }
       const targets = named.length ? named : current?.busy ? [current] : [];
       if (!targets.length) {
         current?.stop();
-        return void (await tg.sendMessage(cid, '🛑 Nothing is running.' + runningHint()));
+        return void (await sendPlain(cid, '🛑 Nothing is running.' + runningHint()));
       }
       return void (await stopTurns(cid, targets));
     }
 
     case '/status':
-      return void (await tg.sendMessage(cid, statusText()));
+      return void (await sendPlain(cid, statusText()));
 
     case '/send':
       return void (await sendPath(cid, arg));
@@ -728,11 +733,11 @@ async function onCommand(cmd: string, arg: string) {
     case '/autosend': {
       const wanted = arg === 'on' ? true : arg === 'off' ? false : (state.get(cid).autoSend ?? app.autoSend);
       if (arg === 'on' || arg === 'off') state.patch(cid, { autoSend: arg === 'on' });
-      return void (await tg.sendMessage(cid, `Auto-send files: <b>${wanted ? 'on' : 'off'}</b>`));
+      return void (await sendPlain(cid, `Auto-send files: <b>${wanted ? 'on' : 'off'}</b>`));
     }
 
     case '/context':
-      return void (await tg.sendMessage(cid, `<i>${esc(current?.contextLine() ?? 'no session')}</i>`));
+      return void (await sendPlain(cid, `<i>${esc(current?.contextLine() ?? 'no session')}</i>`));
 
     case '/model':
       return void (await configMenu('model', 'Model'));
@@ -744,18 +749,18 @@ async function onCommand(cmd: string, arg: string) {
       return void (await configMenu('agent', 'Agent'));
 
     case '/plan': {
-      if (!current?.sessionId) return void (await tg.sendMessage(cid, 'No session open.'));
+      if (!current?.sessionId) return void (await sendPlain(cid, 'No session open.'));
       const want = arg === 'on' ? true : arg === 'off' ? false : !current.isPlan();
       await current.setPlan(want);
-      return void (await tg.sendMessage(cid, want ? '📐 Plan mode ON (read-only).' : '🛠 Plan mode OFF.'));
+      return void (await sendPlain(cid, want ? '📐 Plan mode ON (read-only).' : '🛠 Plan mode OFF.'));
     }
 
     case '/trust':
-      if (!current) return void (await tg.sendMessage(cid, 'No project open.'));
+      if (!current) return void (await sendPlain(cid, 'No project open.'));
       return void (await trustPrompt(current));
 
     default:
-      await tg.sendMessage(cid, `Unknown command <code>${esc(cmd)}</code>. /help`);
+      await sendPlain(cid, `Unknown command <code>${esc(cmd)}</code>. /help`);
   }
 }
 
@@ -796,8 +801,8 @@ function runningHint(): string {
 }
 
 async function stopTurns(cid: number, targets: VibeSession[]): Promise<void> {
-  if (!targets.length) return void (await tg.sendMessage(cid, '🛑 Nothing is running.'));
-  await tg.sendMessage(cid, `🛑 Cancelling ${targets.map((s) => `<b>${esc(path.basename(s.cwd))}</b>`).join(', ')}…`);
+  if (!targets.length) return void (await sendPlain(cid, '🛑 Nothing is running.'));
+  await sendPlain(cid, `🛑 Cancelling ${targets.map((s) => `<b>${esc(path.basename(s.cwd))}</b>`).join(', ')}…`);
   const results = await Promise.all(targets.map(async (s) => ({ s, graceful: await s.forceStop() })));
   const stopped = results.filter((r) => r.graceful).map((r) => path.basename(r.s.cwd));
   const stuck = results.filter((r) => !r.graceful);
@@ -809,7 +814,7 @@ async function stopTurns(cid: number, targets: VibeSession[]): Promise<void> {
   if (stuck.length) {
     lines.push(`💀 Killed after ignoring the cancel: ${stuck.map((r) => `<b>${esc(path.basename(r.s.cwd))}</b>`).join(', ')}`);
   }
-  await tg.sendMessage(cid, lines.join('\n'));
+  await sendPlain(cid, lines.join('\n'));
 }
 
 // ---------------------------------------------------------------- projects
@@ -820,9 +825,9 @@ async function projectMenu(page: number) {
   if (!dirs.length) {
     const key = registry.add(async () => {
       pending = { kind: 'project-name' };
-      await tg.sendMessage(cid, 'Name for the new project? (letters, digits, dot, dash, underscore)');
+      await sendPlain(cid, 'Name for the new project? (letters, digits, dot, dash, underscore)');
     });
-    await tg.sendMessage(
+    await sendPlain(
       cid,
       `No projects yet in\n<code>${esc(app.projectsRoot)}</code>`,
       [[{ text: '🆕 New project', callback_data: `cb:${key}:new` }]],
@@ -845,7 +850,7 @@ async function projectMenu(page: number) {
 
   const newKey = registry.add(async () => {
     pending = { kind: 'project-name' };
-    await tg.sendMessage(cid, 'Name for the new project? (letters, digits, dot, dash, underscore)');
+    await sendPlain(cid, 'Name for the new project? (letters, digits, dot, dash, underscore)');
   });
   rows.push([{ text: '🆕 New project', callback_data: `cb:${newKey}:new` }]);
 
@@ -863,7 +868,7 @@ async function projectMenu(page: number) {
     rows.push(nav);
   }
 
-  await tg.sendMessage(cid, `<b>Projects</b>\n<code>${esc(app.projectsRoot)}</code>`, rows);
+  await sendPlain(cid, `<b>Projects</b>\n<code>${esc(app.projectsRoot)}</code>`, rows);
 }
 
 function listProjects(): string[] {
@@ -886,16 +891,16 @@ async function createProject(rawName: string) {
   const cid = chatId!;
   const name = rawName.trim();
   if (!/^[A-Za-z0-9._-]{1,64}$/.test(name)) {
-    await tg.sendMessage(cid, 'Invalid name. Use letters, digits, dot, dash or underscore (max 64).');
+    await sendPlain(cid, 'Invalid name. Use letters, digits, dot, dash or underscore (max 64).');
     return;
   }
   const cwd = path.join(app.projectsRoot, name);
   if (fs.existsSync(cwd)) {
-    await tg.sendMessage(cid, `Already exists: <code>${esc(cwd)}</code>`);
+    await sendPlain(cid, `Already exists: <code>${esc(cwd)}</code>`);
     return;
   }
   fs.mkdirSync(cwd, { recursive: true });
-  await tg.sendMessage(cid, `📁 Created <code>${esc(cwd)}</code>`);
+  await sendPlain(cid, `📁 Created <code>${esc(cwd)}</code>`);
   await attachProject(cwd, { newSession: true });
 }
 
@@ -904,11 +909,11 @@ async function attachPath(arg: string) {
   const raw = arg.startsWith('~') ? path.join(process.env.HOME ?? '', arg.slice(1)) : arg;
   const resolved = path.resolve(app.projectsRoot, raw);
   if (!insideRoot(resolved)) {
-    await tg.sendMessage(cid, `Refused: <code>${esc(resolved)}</code> is outside\n<code>${esc(app.projectsRoot)}</code>`);
+    await sendPlain(cid, `Refused: <code>${esc(resolved)}</code> is outside\n<code>${esc(app.projectsRoot)}</code>`);
     return;
   }
   if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
-    await tg.sendMessage(cid, `Not a directory: <code>${esc(resolved)}</code>`);
+    await sendPlain(cid, `Not a directory: <code>${esc(resolved)}</code>`);
     return;
   }
   await attachProject(resolved, { ask: true });
@@ -934,7 +939,7 @@ async function attachProject(cwd: string, opts: { ask?: boolean; newSession?: bo
   if (session.busy) {
     await adoptProjectState(session);
     const running = session.runningTool();
-    await tg.sendMessage(
+    await sendPlain(
       cid,
       `⏳ <b>${esc(path.basename(cwd))}</b> masih jalan${running ? ` · <i>${esc(running)}</i>` : ''}` +
         '\nStreame dilanjutkan dari sini.',
@@ -944,19 +949,19 @@ async function attachProject(cwd: string, opts: { ask?: boolean; newSession?: bo
   await adoptProjectState(session);
   if (session.sessionId && !opts.ask) {
     rememberSession(cid, session);
-    await tg.sendMessage(cid, `Project <b>${esc(path.basename(cwd))}</b> · session <code>${esc(session.sessionId)}</code>`);
+    await sendPlain(cid, `Project <b>${esc(path.basename(cwd))}</b> · session <code>${esc(session.sessionId)}</code>`);
     await session.flushHeldQuestion();
     return void (await trustPrompt(session));
   }
   if (session.sessionId) {
     // Already had a live session in this project: offer it as the default.
     rememberSession(cid, session);
-    await tg.sendMessage(cid, `Project <b>${esc(path.basename(cwd))}</b> is already open.`, [
+    await sendPlain(cid, `Project <b>${esc(path.basename(cwd))}</b> is already open.`, [
       [
         {
           text: '↩ Continue current session',
           callback_data: `cb:${registry.add(async () => {
-            await tg.sendMessage(cid, 'Continuing.');
+            await sendPlain(cid, 'Continuing.');
           })}:keep`,
         },
       ],
@@ -972,7 +977,7 @@ async function sessionMenu(cwd: string | null | undefined, page: number) {
   const cid = chatId!;
   const scope = cwd === null ? undefined : (cwd ?? current?.cwd);
   if (scope === undefined && !current) {
-    await tg.sendMessage(cid, 'No project open. Use /projects first.');
+    await sendPlain(cid, 'No project open. Use /projects first.');
     return;
   }
 
@@ -990,7 +995,7 @@ async function sessionMenu(cwd: string | null | undefined, page: number) {
     // Never show sessions from directories the bot cannot open.
     if (scope === undefined) sessions = sessions.filter((s) => insideRoot(s.cwd));
   } catch (e: any) {
-    await tg.sendMessage(cid, `⚠️ could not list sessions: ${esc(e.message)}`);
+    await sendPlain(cid, `⚠️ could not list sessions: ${esc(e.message)}`);
     return;
   } finally {
     temporary?.kill();
@@ -1029,15 +1034,15 @@ async function sessionMenu(cwd: string | null | undefined, page: number) {
   }
 
   const header = scope ? `Sessions in <b>${esc(path.basename(scope))}</b>` : 'Sessions in <b>all projects</b>';
-  await tg.sendMessage(cid, `${header}${sessions.length ? ` · ${sessions.length}` : ' · none yet'}`, rows);
+  await sendPlain(cid, `${header}${sessions.length ? ` · ${sessions.length}` : ' · none yet'}`, rows);
 }
 
 async function openSession(s: SessionSummary) {
   const cid = chatId!;
   const cwd = s.cwd || current?.cwd;
-  if (!cwd) return void (await tg.sendMessage(cid, 'This session has no directory.'));
+  if (!cwd) return void (await sendPlain(cid, 'This session has no directory.'));
 
-  const notice = await tg.sendMessage(cid, `⏳ restoring <i>${esc(s.title ?? s.sessionId)}</i>…`);
+  const notice = await sendPlain(cid, `⏳ restoring <i>${esc(s.title ?? s.sessionId)}</i>…`);
   const previous = current;
   const session = current?.cwd === cwd ? current : await pool.open(cwd);
   // A turn is running in this project: go back to it rather than yanking the session away.
@@ -1055,7 +1060,6 @@ async function openSession(s: SessionSummary) {
   state.patch(cid, { cwd, sessionId: s.sessionId });
   await tg.editMarkup(cid, notice, undefined, `<i>restored</i>`);
   await postRecap(resumed, s);
-  await refreshGauge();
   await trustPrompt(session);
 }
 
@@ -1063,7 +1067,7 @@ async function postRecap(replay: Replay, info: SessionSummary) {
   const cid = chatId!;
   const messages = replay.messages.filter((m) => m.text.trim());
   if (!messages.length) {
-    await tg.sendMessage(cid, `↩ Switched to <b>${esc(replay.title ?? info.title ?? 'session')}</b> (already open in this process).`);
+    await sendPlain(cid, `↩ Switched to <b>${esc(replay.title ?? info.title ?? 'session')}</b> (already open in this process).`);
     return;
   }
   const tail = messages.slice(-app.resumeTail);
@@ -1078,19 +1082,18 @@ async function postRecap(replay: Replay, info: SessionSummary) {
     const text = m.text.length > 400 ? m.text.slice(0, 400) + '…' : m.text;
     return `${who} ${renderMarkdownish(text)}`;
   });
-  await tg.sendMessage(cid, [...head, '', ...body].join('\n'));
+  await sendPlain(cid, [...head, '', ...body].join('\n'));
 }
 
 async function newSessionHere() {
   const cid = chatId!;
-  if (!current) return void (await tg.sendMessage(cid, 'No project open. Use /projects first.'));
+  if (!current) return void (await sendPlain(cid, 'No project open. Use /projects first.'));
   await current.newSession();
   if (app.startModel) await current.setConfig('model', app.startModel).catch(() => undefined);
   if (app.startThinking) await current.setConfig('thinking', app.startThinking).catch(() => undefined);
   if (app.startMode) await current.setMode(app.startMode).catch(() => undefined);
   rememberSession(cid, current);
-  await tg.sendMessage(cid, `🆕 New session in <b>${esc(path.basename(current.cwd))}</b>\n<i>${esc(current.contextLine())}</i>`);
-  await refreshGauge();
+  await sendPlain(cid, `🆕 New session in <b>${esc(path.basename(current.cwd))}</b>\n<i>${esc(current.contextLine())}</i>`);
   await trustPrompt(current);
 }
 
@@ -1111,14 +1114,14 @@ async function trustPrompt(session: VibeSession) {
     const key = registry.add(async () => {
       try {
         const status = await session.decideTrust(decision);
-        await tg.sendMessage(cid, `Trust: <b>${esc(status ?? 'unknown')}</b>`);
+        await sendPlain(cid, `Trust: <b>${esc(status ?? 'unknown')}</b>`);
       } catch (e: any) {
-        await tg.sendMessage(cid, `⚠️ ${esc(e.message)}`);
+        await sendPlain(cid, `⚠️ ${esc(e.message)}`);
       }
     });
     rows.push([{ text: labels[decision]!, callback_data: `cb:${key}:${decision}` }]);
   }
-  await tg.sendMessage(
+  await sendPlain(
     cid,
     `⚠️ <b>Untrusted folder</b>\n<code>${esc(session.cwd)}</code>\nVibe will not load this folder's project config (AGENTS.md, .vibe/) until you trust it.`,
     rows,
@@ -1129,19 +1132,19 @@ async function trustPrompt(session: VibeSession) {
 
 async function configMenu(configId: string, title: string) {
   const cid = chatId!;
-  if (!current?.sessionId) return void (await tg.sendMessage(cid, 'No session open.'));
+  if (!current?.sessionId) return void (await sendPlain(cid, 'No session open.'));
   const option = current.configs.get(configId);
-  if (!option) return void (await tg.sendMessage(cid, `No <code>${esc(configId)}</code> option.`));
+  if (!option) return void (await sendPlain(cid, `No <code>${esc(configId)}</code> option.`));
 
   const rows: Keyboard = option.options.slice(0, 24).map((opt) => {
     const key = registry.add(async () => {
       await current!.setConfig(configId, opt.value);
-      await tg.sendMessage(cid, `${title}: <b>${esc(opt.name)}</b>`);
+      await sendPlain(cid, `${title}: <b>${esc(opt.name)}</b>`);
     });
     const mark = opt.value === option.currentValue ? '● ' : '';
     return [{ text: `${mark}${opt.name}`.slice(0, 60), callback_data: `cb:${key}:pick` }];
   });
-  await tg.sendMessage(cid, `<b>${title}</b> — current <code>${esc(option.currentValue)}</code>`, rows);
+  await sendPlain(cid, `<b>${title}</b> — current <code>${esc(option.currentValue)}</code>`, rows);
 }
 
 // ---------------------------------------------------------------- callbacks
