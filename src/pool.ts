@@ -45,20 +45,34 @@ export class ProjectPool {
   /** Attach to the project's process, starting one if needed. */
   async open(cwd: string): Promise<VibeSession> {
     const existing = this.entries.get(cwd);
-    if (existing) {
+    if (existing?.session.isAlive()) {
       existing.usedAt = Date.now();
       return existing.session;
+    }
+    // The agent died (crash, OOM, killed): drop it and build a fresh process that carries on
+    // with the same saved session instead of leaving the chat wedged.
+    const previousId = existing?.session.sessionId ?? null;
+    if (existing) {
+      this.log(`agent for ${cwd} is gone (${existing.session.deadReason()}); restarting it`);
+      this.entries.delete(cwd);
     }
     const session = new VibeSession(this.bin, cwd, this.ports, this.registry, this.log);
     await session.connect();
     this.entries.set(cwd, { session, usedAt: Date.now() });
+    if (previousId) {
+      await session
+        .resume(previousId)
+        .catch((e: Error) => this.log(`could not resume ${previousId}: ${e.message}`));
+    }
     await this.enforceLimit(cwd);
     return session;
   }
 
   /** Any live connection, used for `session/list` without starting a new project. */
   any(): VibeSession | undefined {
-    return [...this.entries.values()].sort((a, b) => b.usedAt - a.usedAt)[0]?.session;
+    return [...this.entries.values()]
+      .filter((e) => e.session.isAlive())
+      .sort((a, b) => b.usedAt - a.usedAt)[0]?.session;
   }
 
   /** A throwaway connection, for listing sessions when no project is open. */
@@ -78,6 +92,14 @@ export class ProjectPool {
 
   list(): string[] {
     return [...this.entries.keys()];
+  }
+
+  /** Stop every project and wait for the children to be gone (used on SIGTERM). */
+  async stopAll(): Promise<void> {
+    if (this.timer) clearInterval(this.timer);
+    const entries = [...this.entries.entries()];
+    this.entries.clear();
+    await Promise.all(entries.map(([, entry]) => entry.session.killAndWait().catch(() => undefined)));
   }
 
   shutdown(): void {

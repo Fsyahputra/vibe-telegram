@@ -7,6 +7,12 @@ export type ChatState = {
   cwd?: string;
   sessionId?: string;
   recent: string[];
+  /** True once the user ran /menu off, so a restart does not bring it back. */
+  menuHidden?: boolean;
+  /** `/autosend off` sets this to false; unset means "use the config default". */
+  autoSend?: boolean;
+  /** ISO timestamp of the turn currently running; survives a crash so the restart can be reported. */
+  turnStartedAt?: string;
 };
 
 type File = { chats: Record<string, ChatState> };

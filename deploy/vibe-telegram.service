@@ -1,0 +1,23 @@
+[Unit]
+Description=Vibe Telegram bridge (Mistral Vibe over ACP)
+Documentation=file:///home/fadhil/vibe-project/vibe-telegram/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/fadhil/vibe-project/vibe-telegram
+# `vibe-acp` and `node` both live in ~/.local/bin, and systemd user services start with a
+# minimal PATH.
+Environment=PATH=/home/fadhil/.local/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=/home/fadhil/vibe-project/vibe-telegram/.env
+ExecStart=/home/fadhil/.local/bin/node src/main.ts
+Restart=always
+RestartSec=3
+# SIGTERM is handled in-process: it stops the poller and kills the agent children so no
+# session lease stays behind.
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target

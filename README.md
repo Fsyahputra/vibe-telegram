@@ -19,6 +19,25 @@ can be selected. A **session** is a saved conversation belonging to one project.
 | `/sessions all` | the same across every project inside the root |
 | `/new` | fresh conversation in the current project |
 | `/trust` | re-open the trust prompt for a folder Vibe does not trust yet |
+| `/menu` · `/menu off` | show or hide the persistent button keyboard |
+| `/send <path>` | push a project file to this chat (images go as photos, rest as documents) |
+| `/autosend on\|off` | whether the files the agent writes are sent automatically |
+
+## Interface
+
+Two ways in, same commands behind both:
+
+- **Persistent keyboard** under the input field — deliberately only the five things worth a tap:
+  `📁 Projects · 🗂 Sessions · ✨ New · ⏹ Stop`, plus a single gauge row `📊 3% · 12k/400k`. The gauge
+  is the session's context, updated in place every `MENU_REFRESH_SEC` (60s) and at the end of every
+  turn; tapping it opens `/status`. Telegram only renders a keyboard that arrives with a message, so
+  a refresh is a silent one-line message that is deleted immediately — the keyboard outlives it, so
+  nothing is left in the chat. `/menu off` hides the whole thing, remembered across restarts.
+- **☰ command menu** — all 15 commands with descriptions, registered through `setMyCommands` at
+  startup, so `/` autocompletes.
+
+Dead ends are menus now: sending a prompt with no project open lists projects, and with no session
+open lists sessions, instead of answering "no project open".
 
 Switching to a project that has no live process shows its sessions first, with `🆕 New session` at
 the top — you are never dropped into a 200-message context by accident. Opening a saved session
@@ -33,19 +52,33 @@ caps how many stay live; `IDLE_TIMEOUT_MIN` stops the rest.
 |---|---|
 | Prompt from phone | any text message → `session/prompt` |
 | Live streaming | assistant text + tool-call lines in one message, edited as it runs |
+| **Voice in** | a voice note is decoded with `ffmpeg`, transcribed by Voxtral (`/v1/audio/transcriptions`), echoed as `🎙 …` and run as a normal prompt (≤ `STT_MAX_SEC`, default 300s) |
+| **Images in** | send a photo or an image document → it reaches the model as an `image` block (png/jpeg/gif/webp, ≤ 10 MB, ≤ 8 per message) |
+| **Files in** | any document/video is saved to `<project>/.telegram/inbox/` (ignored through `.git/info/exclude`); text files ≤ 128 kB are embedded in the prompt, everything else is linked by path |
+| **Files out** | `send_file` — a real MCP tool the agent calls itself (`src/mcp.ts`, injected through `mcpServers`, `AGENT_SEND`) — plus `/send <path>` and auto-send of the files it wrote (`AUTO_SEND`, max 3 files/20 MB per turn, deduped, never the inbox or `.git`) |
+| **Waiting states** | your message gets an 👀 reaction, the chat header shows `typing…`, and every running tool carries a seconds counter (`▸ run tests · 12s`) so a slow call never looks hung |
 | **Approve tools** | `session/request_permission` → inline buttons (allow once / this folder / always / deny / cancel) |
 | Answer agent questions | ACP elicitation → inline buttons, or free text as the next message |
 | **Switch model** | `/model` |
 | **Switch approval mode** | `/mode` (ask · accept-edits · smart-approve · auto-approve) |
 | **Switch reasoning** | `/thinking` |
 | **Plan mode** | `/plan` — swaps to the read-only agent profile (`plan-readonly`) |
-| **Context gauge** | `/context`, plus a footer under every answer: `ctx 12k/400k (3%) · mode · model · thinking` |
+| **Context gauge** | on the `📊` button, self-updating; `/context` and the footer of every answer print the same numbers |
 | New conversation / cancel | `/new`, `/stop` |
 | Projects | `/projects`, `/cd` — folders inside `PROJECTS_ROOT` only |
 | Sessions | `/sessions [all]`, resume with recap |
 
-Not implemented on purpose: file attachments, voice, session browsing, revert/fork, scheduled
-tasks, multi-user. Add them only when the minimal version feels limiting.
+Voice transcription needs `MISTRAL_API_KEY` in `.env`; without it the bot says so instead of
+failing silently. The design notes live in [`PLAN-media.md`](PLAN-media.md).
+
+`send_file` is handed to the session as an MCP server (`mcpServers` in `session/new`), so Vibe
+lists it as `mcp_telegram.send_file` and the agent calls it without being asked: the tool can
+only read inside the project directory and only posts into the chat its session belongs to, and
+the bot approves that one tool itself instead of sending you a button. `AGENT_SEND=0` drops the
+tool entirely.
+
+Not implemented on purpose: TTS, video frames, session browsing, revert/fork, scheduled tasks,
+multi-user. Add them only when the minimal version feels limiting.
 
 ## Requirements
 
@@ -65,27 +98,31 @@ npm start
 Leave `TELEGRAM_ALLOWED_USER_ID` empty and the bot refuses everyone but still tells each
 sender their numeric id — that is how you find yours.
 
-### Run it 24/7
+### Run it 24/7 with systemd (user service)
+
+The unit lives in the repo, [`deploy/vibe-telegram.service`](deploy/vibe-telegram.service):
 
 ```bash
-# ~/.config/systemd/user/vibe-telegram.service
-[Unit]
-Description=Vibe Telegram bridge
-After=network-online.target
-
-[Service]
-WorkingDirectory=%h/vibe-project/vibe-telegram
-EnvironmentFile=%h/vibe-project/vibe-telegram/.env
-ExecStart=/usr/bin/env node src/main.ts
-Restart=always
-RestartSec=3
-
-[Install]
-WantedBy=default.target
+install -m 644 deploy/vibe-telegram.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now vibe-telegram
+loginctl enable-linger "$USER"      # keep it running after logout
 ```
 
-`systemctl --user enable --now vibe-telegram` (then `loginctl enable-linger $USER` so it
-survives logout).
+It sets an explicit `PATH` (both `node` and `vibe-acp` live in `~/.local/bin`, which a user
+service does not inherit), loads `.env` through `EnvironmentFile`, restarts on any exit, and
+sends `SIGTERM` — which the bot handles by stopping the poller and killing its agent children, so
+no session lease is left behind.
+
+```bash
+systemctl --user status vibe-telegram        # state, pid, recent log
+journalctl --user-unit vibe-telegram -f       # follow the log
+systemctl --user restart vibe-telegram       # reload after a code change
+```
+
+No systemd? `npm run start:forever` does the same loop in a shell, appending to
+`~/.local/state/vibe-telegram/bot.log` so a crash is still readable after the restart. Run only
+one of the two: two pollers fight over `getUpdates`.
 
 ## Security model
 
@@ -111,7 +148,10 @@ Telegram ──long poll──▶ src/main.ts ──▶ src/session.ts ──JSO
 - `src/acp.ts` — JSON-RPC 2.0 client, one JSON object per line, agent→client requests answered
   asynchronously so a permission prompt never blocks the reader loop.
 - `src/session.ts` — one Vibe session, turn buffering and throttled message edits.
-- `src/telegram.ts` — Bot API (send/edit/answer/callback), no dependencies.
+- `src/telegram.ts` — Bot API (send/edit/answer/callback/download/upload), no dependencies.
+- `src/media.ts` — which file a message carries, naming, classification, auto-send filters.
+- `src/mcp.ts` — the `telegram` MCP server: one `send_file` tool, stdio JSON-RPC, spawned by Vibe.
+- `src/stt.ts` — voice notes → text through Voxtral, `ffmpeg` for decoding.
 - `src/config.ts` — environment configuration.
 
 ## Verifying it
@@ -122,6 +162,11 @@ node scripts/probe.ts ~/porto     # handshake: prints real session/new + configO
 node scripts/smoke.ts ~/porto     # one real turn, no Telegram (small token cost)
 node scripts/smoke-permission.ts ~/porto   # approval path, presses the button itself
 node scripts/smoke-projects.ts    # pool reuse, session listing, resume/lease, trust
+node scripts/smoke-media.ts       # media rules: file picking, naming, classification (offline)
+node scripts/smoke-stt.ts         # voice → text against Voxtral (speech synthesised with ffmpeg)
+node scripts/smoke-attach.ts      # image + embedded resource blocks against a real agent (1 call)
+node scripts/smoke-question.ts    # multi-question wizard, multi-select, free text, cancel (offline)
+node scripts/smoke-flush.ts       # 429 backoff, no duplicate live message (offline)
 ```
 
 ## ACP surface Vibe actually offers (verified against `vibe-acp` 3.1.5)
@@ -145,6 +190,10 @@ Agent→client: `session/update` (incl. `usage_update.used/.size`), `session/req
 
 ## Gotchas found in practice
 
+- **A dead agent no longer wedges the bot.** When `vibe-acp` exits (crash, OOM, killed), every
+  ACP call fails fast and the project is dropped, so your next message starts a fresh process and
+  resumes the same session. Before, requests waited forever and the bot looked dead until it was
+  restarted by hand.
 - **A session has a lease.** Loading one that another `vibe-acp` process (or a terminal CLI) holds
   fails with `Session is already open`. The bot reports it instead of pretending; close the other
   client first. Stopping a process is awaited (`killAndWait`) so the lease is released before reuse.
@@ -152,3 +201,6 @@ Agent→client: `session/update` (incl. `usage_update.used/.size`), `session/req
   `trust_repo`, `decline`) only for folders that carry project config (`AGENTS.md`, `.vibe/`).
   A plain folder has nothing to trust, so the bot stays quiet.
 - **`session/load` replays everything.** Never render the replay as chat; collect it into the recap.
+- **Voice is transcribed on the bot side.** `promptCapabilities.audio` is `false`, so the agent never
+  receives audio; it receives the transcript. Telegram voice notes are OGG/Opus and are converted to
+  16 kHz mono wav before upload.

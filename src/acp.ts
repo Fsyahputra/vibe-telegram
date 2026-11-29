@@ -31,6 +31,8 @@ export class Acp {
   private pending = new Map<number, Pending>();
   /** Session ids this process currently has open (Vibe refuses a second open of the same id). */
   readonly opened = new Set<string>();
+  /** Set once the child is gone, so later calls fail fast instead of waiting forever. */
+  private exitInfo: string | null = null;
 
   private handlers: AcpHandlers;
 
@@ -43,7 +45,30 @@ export class Acp {
     this.proc.stderr.on('data', (d: string) => {
       for (const line of d.split('\n')) if (line.trim()) this.log(`agent: ${line.trim()}`);
     });
-    this.proc.on('exit', (code, signal) => this.log(`agent exited code=${code} signal=${signal}`));
+    // A dead agent must never surface as an uncaught 'error' event, and must never leave a
+    // request pending: both used to freeze the bot until it was restarted by hand.
+    this.proc.stdin.on('error', (e: Error) => this.log(`agent stdin error: ${e.message}`));
+    this.proc.on('error', (e: Error) => {
+      this.exitInfo ??= `agent unavailable: ${e.message}`;
+      this.log(this.exitInfo);
+      this.failPending(this.exitInfo);
+    });
+    this.proc.on('exit', (code, signal) => {
+      this.exitInfo = `agent exited (code=${code} signal=${signal})`;
+      this.log(this.exitInfo);
+      this.failPending(this.exitInfo);
+    });
+  }
+
+  /** False once the child is gone: the session behind it has to be rebuilt. */
+  get alive(): boolean {
+    return this.exitInfo === null;
+  }
+
+  /** Reject everything still in flight, so no caller awaits a response that cannot come. */
+  private failPending(reason: string) {
+    for (const [, p] of this.pending) p.reject(new Error(reason));
+    this.pending.clear();
   }
 
   private log(line: string) {
@@ -51,7 +76,18 @@ export class Acp {
   }
 
   private send(msg: Json) {
+    if (!this.alive || this.proc.stdin.destroyed || this.proc.stdin.writableEnded) {
+      throw new Error(this.exitInfo ?? 'agent stdin is closed');
+    }
     this.proc.stdin.write(JSON.stringify(msg) + '\n');
+  }
+
+  private trySend(msg: Json) {
+    try {
+      this.send(msg);
+    } catch (e: any) {
+      this.log(`could not answer the agent: ${e.message}`);
+    }
   }
 
   private onData(chunk: string) {
@@ -96,8 +132,8 @@ export class Acp {
   }
 
   private respond(method: string, id: number, params: Json) {
-    const reply = (result: Json) => this.send({ jsonrpc: '2.0', id, result });
-    const fail = (message: string) => this.send({ jsonrpc: '2.0', id, error: { code: -32601, message } });
+    const reply = (result: Json) => this.trySend({ jsonrpc: '2.0', id, result });
+    const fail = (message: string) => this.trySend({ jsonrpc: '2.0', id, error: { code: -32601, message } });
 
     if (method === 'session/request_permission') {
       this.handlers
@@ -130,13 +166,26 @@ export class Acp {
   request<T = any>(method: string, params: Json): Promise<T> {
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
+      if (!this.alive) {
+        reject(new Error(this.exitInfo ?? 'agent process is not running'));
+        return;
+      }
       this.pending.set(id, { resolve, reject });
-      this.send({ jsonrpc: '2.0', id, method, params });
+      try {
+        this.send({ jsonrpc: '2.0', id, method, params });
+      } catch (e) {
+        this.pending.delete(id);
+        reject(e as Error);
+      }
     });
   }
 
   notify(method: string, params: Json) {
-    this.send({ jsonrpc: '2.0', method, params });
+    try {
+      this.send({ jsonrpc: '2.0', method, params });
+    } catch (e: any) {
+      this.log(`dropped ${method}: ${e.message}`);
+    }
   }
 
   async initialize() {
@@ -147,14 +196,15 @@ export class Acp {
     });
   }
 
-  async newSession(cwd: string) {
-    const res = await this.request('session/new', { cwd, mcpServers: [] });
+  /** `mcpServers` are ACP stdio/http entries; Vibe turns them into tools for the session. */
+  async newSession(cwd: string, mcpServers: Json[] = []) {
+    const res = await this.request('session/new', { cwd, mcpServers });
     if (res?.sessionId) this.opened.add(String(res.sessionId));
     return res;
   }
 
-  async loadSession(cwd: string, sessionId: string) {
-    const res = await this.request('session/load', { cwd, sessionId, mcpServers: [] });
+  async loadSession(cwd: string, sessionId: string, mcpServers: Json[] = []) {
+    const res = await this.request('session/load', { cwd, sessionId, mcpServers });
     this.opened.add(sessionId);
     return res;
   }
@@ -190,16 +240,31 @@ export class Acp {
     return this.request('session/set_mode', { sessionId, modeId });
   }
 
-  async prompt(sessionId: string, text: string) {
-    return this.request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
+  /** Content is a list of ACP blocks: `text`, `image`, `resource_link`, `resource`. */
+  async prompt(sessionId: string, content: Record<string, unknown>[]) {
+    return this.request('session/prompt', { sessionId, prompt: content });
   }
 
   cancel(sessionId: string) {
     this.notify('session/cancel', { sessionId });
   }
 
+  /** Exit status, or null while the child is alive. */
+  get status(): string | null {
+    return this.exitInfo;
+  }
+
   kill() {
     this.proc.kill('SIGTERM');
+  }
+
+  /** Last resort: the agent ignored SIGTERM, so it must not hold the cgroup hostage. */
+  forceKill() {
+    try {
+      if (this.proc.exitCode === null && this.proc.signalCode === null) this.proc.kill('SIGKILL');
+    } catch {
+      /* already gone */
+    }
   }
 
   /** Resolve once the agent process is gone, so its session leases are released. */

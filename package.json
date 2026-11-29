@@ -10,7 +10,10 @@
   "scripts": {
     "start": "node src/main.ts",
     "probe": "node scripts/probe.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "smoke:question": "node scripts/smoke-question.ts",
+    "smoke:flush": "node scripts/smoke-flush.ts",
+    "start:forever": "bash scripts/supervise.sh"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

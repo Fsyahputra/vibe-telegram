@@ -2,8 +2,23 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { config as app } from './config.ts';
-import { Telegram, esc, type Keyboard } from './telegram.ts';
-import { CallbackRegistry, VibeSession, type Replay, type SessionSummary } from './session.ts';
+import { Telegram, esc, type Keyboard, type ReplyKeyboard, type TgFileRef, type TgUpdate, type TgUpload } from './telegram.ts';
+import { sttEnabled, transcribe } from './stt.ts';
+import {
+  AUTO_SEND_IGNORE,
+  EMBED_MAX_BYTES,
+  IMAGE_MIMES,
+  MAX_IMAGE_BYTES,
+  MB,
+  ensureGitExclude,
+  isTextish,
+  mediaRefOf,
+  mimeOf,
+  safeName,
+  sizeLabel,
+  type MediaRef,
+} from './media.ts';
+import { CallbackRegistry, VibeSession, type PromptAttachment, type PromptInput, type Replay, type SessionSummary } from './session.ts';
 import { ProjectPool } from './pool.ts';
 import { StateStore } from './state.ts';
 
@@ -13,9 +28,38 @@ const state = new StateStore(app.statePath);
 const ac = new AbortController();
 const log = (line: string) => console.log(`[vibe-telegram] ${line}`);
 
+// A chat bridge should survive its own bugs: log and keep serving instead of dying silently.
+process.on('unhandledRejection', (e: any) => log(`unhandled rejection: ${e?.stack ?? e}`));
+process.on('uncaughtException', (e: Error) => log(`uncaught exception: ${e?.stack ?? e.message}`));
+
+/** A message update from Telegram (text messages only). */
+type TgMessage = NonNullable<TgUpdate['message']>;
+
 let chatId: number | null = null;
 let current: VibeSession | null = null;
 let pending: { kind: 'project-name' } | { kind: 'question'; key: string } | null = null;
+
+/**
+ * The `telegram` MCP server: gives the agent a `send_file` tool, so it can hand a file to this
+ * chat itself instead of relying on `autoSendFiles` to guess what it wrote. One process per
+ * session, started by Vibe with the chat and the project directory baked into its environment.
+ */
+function agentMcpServers(cwd: string): Record<string, unknown>[] {
+  if (!app.agentSend || !chatId) return [];
+  return [
+    {
+      name: 'telegram',
+      command: process.execPath,
+      args: [path.join(import.meta.dirname, 'mcp.ts')],
+      env: [
+        { name: 'TELEGRAM_BOT_TOKEN', value: app.token },
+        { name: 'TELEGRAM_CHAT_ID', value: String(chatId) },
+        { name: 'TELEGRAM_PROJECT_ROOT', value: cwd },
+        { name: 'SEND_MAX_MB', value: String(app.sendMaxMb) },
+      ],
+    },
+  ];
+}
 
 const pool = new ProjectPool({
   bin: app.vibeBin,
@@ -24,6 +68,7 @@ const pool = new ProjectPool({
     edit: (id, html, keyboard) => tg.editMessage(chatId!, id, html, keyboard),
     editMarkup: (id, keyboard, html) => tg.editMarkup(chatId!, id, keyboard, html),
     streamIntervalMs: app.streamIntervalMs,
+    mcpServers: (cwd) => agentMcpServers(cwd),
   },
   registry,
   log,
@@ -45,10 +90,82 @@ const HELP = [
   '/sessions all — across every project',
   '/new — start a fresh conversation',
   '',
+  '<b>Files</b>',
+  'Send a photo, document or video → the agent gets it (inbox:',
+  '<code>PROJECT_INBOX</code>, default <code>.telegram/inbox</code>)',
+  '/send &lt;path&gt; — push a project file back to this chat',
+  '/autosend on|off — files the agent writes are sent automatically',
+  '',
   '<b>Controls</b>',
-  '/model · /thinking · /mode · /plan',
+  '/model · /thinking · /mode · /agent · /plan',
   '/context · /status · /stop · /trust',
+  '',
+  '<b>Menu</b>',
+  '/menu — show the buttons under the input field',
+  '/menu off — hide them',
+  '',
+  '<i>The</i> 📊 <i>button is this session\'s context gauge — it updates itself, tap it for /status.</i>',
+  '<i>Everything else is a command: use the</i> ☰ <i>button in Telegram to browse them all.</i>',
 ].join('\n');
+
+// Buttons under the input field. Deliberately few — everything else is a command, reachable
+// through the ☰ menu — except the context gauge, which lives on its own button and refreshes
+// itself in place.
+const PLACEHOLDER = 'Prompt, /command, or a button…';
+const GAUGE = '📊';
+
+/** Label of the gauge button, e.g. `📊 3% · 12k/400k`. */
+function gaugeLabel(): string {
+  return current?.sessionId ? `${GAUGE} ${current.usageLabel()}` : `${GAUGE} ctx —`;
+}
+
+function menuRows(): ReplyKeyboard {
+  return [
+    ['📁 Projects', '🗂 Sessions'],
+    ['✨ New', '⏹ Stop'],
+    [gaugeLabel()],
+  ];
+}
+
+const BUTTON_COMMANDS = new Map<string, string>([
+  ['📁 Projects', '/projects'],
+  ['🗂 Sessions', '/sessions'],
+  ['✨ New', '/new'],
+  ['⏹ Stop', '/stop'],
+]);
+
+/** A persistent-keyboard button is just a shortcut for its command; the gauge opens /status. */
+function commandForButton(text: string): string | undefined {
+  if (text.startsWith(GAUGE)) return '/status';
+  return BUTTON_COMMANDS.get(text);
+}
+
+// What Telegram shows behind the ☰ / slash menu.
+const COMMANDS: { command: string; description: string }[] = [
+  { command: 'projects', description: 'Pick a project folder (or create one)' },
+  { command: 'sessions', description: 'Saved conversations of this project' },
+  { command: 'new', description: 'Start a fresh conversation' },
+  { command: 'model', description: 'Switch model' },
+  { command: 'thinking', description: 'Switch reasoning effort' },
+  { command: 'mode', description: 'Switch approval mode' },
+  { command: 'plan', description: 'Toggle read-only plan mode' },
+  { command: 'agent', description: 'Switch agent profile' },
+  { command: 'context', description: 'Context gauge for this session' },
+  { command: 'send', description: 'Send a file from the project to this chat' },
+  { command: 'autosend', description: 'Auto-send files the agent writes (on/off)' },
+  { command: 'status', description: 'Project, session, model, mode' },
+  { command: 'stop', description: 'Cancel the running turn' },
+  { command: 'trust', description: 'Re-open the folder trust prompt' },
+  { command: 'cd', description: 'Open a project by path' },
+  { command: 'menu', description: 'Show or hide the button menu' },
+  { command: 'help', description: 'How this bot works' },
+];
+
+const menuShown = new Set<string>();
+
+function menuHiddenFor(cid: number): boolean {
+  return state.get(cid).menuHidden === true;
+}
 
 async function main() {
   fs.mkdirSync(app.projectsRoot, { recursive: true });
@@ -57,11 +174,30 @@ async function main() {
   if (saved.cwd && fs.existsSync(saved.cwd)) {
     log(`last project for chat ${allowedChat()}: ${saved.cwd} (opened on first message)`);
   }
+  await tg
+    .setMyCommands(COMMANDS)
+    .then(() => log(`registered ${COMMANDS.length} commands in the ☰ menu`))
+    .catch((e: Error) => log(`setMyCommands failed: ${e.message}`));
+
+  // Telegram only shows a keyboard that arrived with a message, so push it once at boot:
+  // the buttons are already under the input field before you type anything.
+  const bootChat = allowedChat();
+  if (bootChat && !menuHiddenFor(bootChat)) {
+    await showMenu(bootChat, `⚡️ <b>Vibe online</b> · projects in <code>${esc(app.projectsRoot)}</code>`);
+    log(`menu pushed to chat ${bootChat}`);
+  }
+
+  // A restart in the middle of a turn leaves the chat without an answer: report it unprompted.
+  if (bootChat) await reportInterruptedTurn(bootChat);
+
+  // The gauge button refreshes on its own, even when no turn is running.
+  setInterval(() => void refreshGauge(), app.menuRefreshSec * 1000);
 
   for await (const update of tg.poll(ac.signal)) {
     try {
       if (update.callback_query) await onCallback(update.callback_query);
-      else if (update.message?.text) await onMessage(update.message);
+      // Voice notes, photos and documents carry no `text`, so every message is dispatched.
+      else if (update.message) await onMessage(update.message);
     } catch (e: any) {
       log(`update failed: ${e.stack ?? e.message}`);
       if (chatId) await tg.sendMessage(chatId, `⚠️ ${esc(e.message)}`).catch(() => {});
@@ -76,14 +212,31 @@ function allowedChat(): number | null {
 
 // ---------------------------------------------------------------- messages
 
-async function onMessage(msg: NonNullable<import('./telegram.ts').TgUpdate['message']>) {
+async function onMessage(msg: TgMessage) {
   const userId = msg.from?.id;
   if (!userId || !app.allowedUserIds.includes(String(userId))) {
     await tg.sendMessage(msg.chat.id, `Not allowed. Your Telegram user id is <code>${userId ?? 'unknown'}</code>.`);
     return;
   }
   chatId = msg.chat.id;
-  const text = msg.text!.trim();
+  // A media message carries its words in `caption`, not `text`.
+  const text = (msg.text ?? msg.caption ?? '').trim();
+  const media = mediaRefOf(msg);
+
+  // First contact since this process started: make sure the button menu is there.
+  // /start, /help and /menu show it themselves, so don't double up.
+  const selfShowsMenu = /^\/(start|help|menu)\b/i.test(text);
+  if (!menuShown.has(String(chatId)) && !menuHiddenFor(chatId) && !selfShowsMenu) {
+    menuShown.add(String(chatId));
+    await showMenu(chatId, `⚡️ <b>Vibe</b> · <code>${esc(path.basename(app.projectsRoot))}</code>`);
+  }
+
+  // A persistent-keyboard button is just a shortcut for its command.
+  const fromButton = commandForButton(text);
+  if (fromButton) {
+    await onCommand(fromButton, '');
+    return;
+  }
 
   if (text.startsWith('/')) {
     const [cmd, ...rest] = text.split(/\s+/);
@@ -91,7 +244,18 @@ async function onMessage(msg: NonNullable<import('./telegram.ts').TgUpdate['mess
     return;
   }
 
+  // Stickers, joins and other empty messages have nothing to send to the agent.
+  if (!text && !media) return;
+
   if (!current) await restoreLastProject();
+
+  // A question with no choices is answered by the next message: route it there, not to the agent.
+  const awaiting = current?.pendingTextKey;
+  if (awaiting) {
+    current!.clearTextKey();
+    await registry.dispatch(awaiting, text);
+    return;
+  }
 
   if (pending?.kind === 'question') {
     const key = pending.key;
@@ -106,22 +270,100 @@ async function onMessage(msg: NonNullable<import('./telegram.ts').TgUpdate['mess
   }
 
   if (!current) {
-    await tg.sendMessage(chatId, 'No project open. Use /projects first.');
+    await tg.sendMessage(chatId, 'Pick a project first 👇');
+    await projectMenu(0);
     return;
   }
   if (current.busy) {
+    if (!current.isAlive()) return void (await dropDeadAgent(current.deadReason() ?? 'agent gone'));
     await tg.sendMessage(chatId, '⏳ Still working. Send /stop to cancel.');
     return;
   }
+  if (!current.isAlive()) return void (await dropDeadAgent(current.deadReason() ?? 'agent gone'));
   if (!current.sessionId) {
-    await tg.sendMessage(chatId, 'No session in this project yet. Use /sessions → 🆕 New.');
+    await tg.sendMessage(chatId, 'No session in this project yet 👇');
+    await sessionMenu(undefined, 0);
     return;
   }
 
-  void current.prompt(text).catch(async (e: Error) => {
+  if (media) {
+    log(`media ${media.kind} · ${media.mimeType} · ${sizeLabel(media.file.file_size ?? 0)}`);
+    let input: PromptInput | null;
+    try {
+      input = await buildPromptFromMedia(media, text);
+    } catch (e: any) {
+      await tg.sendMessage(chatId!, `⚠️ ${esc(e.message)}`);
+      return;
+    }
+    if (!input) return;
+    void runTurn(current, input, msg).catch((e: Error) => log(`turn crashed: ${e.stack ?? e.message}`));
+    return;
+  }
+
+  void runTurn(current, text, msg).catch((e: Error) => log(`turn crashed: ${e.stack ?? e.message}`));
+}
+
+/**
+ * One turn as the user sees it: the prompt gets an 👀 reaction, the chat shows "typing…" for as
+ * long as the agent works, and both are cleared when the turn ends.
+ */
+async function runTurn(session: VibeSession, input: PromptInput | string, msg: TgMessage) {
+  const cid = msg.chat.id;
+  const { message_id: mid } = msg;
+  await tg.react(cid, mid, '👀').catch(() => {});
+  void tg.sendChatAction(cid, 'typing').catch(() => {});
+  // Telegram drops the "typing…" state after ~5s and whenever the bot sends or edits a message,
+  // so re-arm it every 3s for as long as the turn runs.
+  const typing = setInterval(() => void tg.sendChatAction(cid, 'typing').catch(() => {}), 3000);
+  state.patch(cid, { turnStartedAt: new Date().toISOString() });
+  try {
+    await session.prompt(input);
+    await tg.react(cid, mid, null).catch(() => {});
+  } catch (e: any) {
     log(`prompt failed: ${e.message}`);
-    await tg.sendMessage(chatId!, `⚠️ ${esc(e.message)}`);
-  });
+    await tg.react(cid, mid, '😵').catch(() => {});
+    if (/agent (exited|unavailable|process is not running|stdin is closed)/i.test(e.message)) {
+      await dropDeadAgent(e.message);
+    } else if (/session is already open|a turn is already running/i.test(e.message)) {
+      // The session is held by another Vibe client (a terminal, for example).
+      await tg.sendMessage(
+        cid,
+        `🔒 ${esc(e.message)}\nThat session is busy in another Vibe client. Send /new to start a fresh one here.`,
+      );
+    } else {
+      await tg.sendMessage(cid, `⚠️ ${esc(e.message)}`);
+    }
+  } finally {
+    clearInterval(typing);
+    state.patch(cid, { turnStartedAt: undefined });
+    // Files the agent wrote go out after the turn, never in the middle of the stream.
+    await autoSendFiles(cid, session.cwd, session.takeTouchedFiles()).catch((e: Error) =>
+      log(`autosend failed: ${e.message}`),
+    );
+    // The gauge on the button only moves when a turn ends, so push it then.
+    await refreshGauge();
+  }
+}
+
+/** Forget a project whose agent process died, so the next message starts a fresh one. */
+async function dropDeadAgent(reason: string): Promise<void> {
+  const cid = chatId!;
+  const dead = current;
+  current = null;
+  if (dead) {
+    await pool.stop(dead.cwd).catch(() => undefined);
+    const saved = state.get(cid);
+    if (saved.sessionId) state.patch(cid, { cwd: dead.cwd, sessionId: saved.sessionId });
+    log(`dropped dead agent in ${dead.cwd}: ${reason}`);
+  }
+  await tg
+    .sendMessage(
+      cid,
+      `💀 <b>Agent process died</b>\n<i>${esc(reason)}</i>\nI dropped it. Send your message again and I will restart it` +
+        (dead ? ` in <b>${esc(path.basename(dead.cwd))}</b>` : '') +
+        '.',
+    )
+    .catch(() => undefined);
 }
 
 async function restoreLastProject(): Promise<void> {
@@ -136,7 +378,220 @@ async function restoreLastProject(): Promise<void> {
   log(`restored ${saved.cwd}${saved.sessionId ? ` / ${saved.sessionId}` : ''}`);
 }
 
+// ---------------------------------------------------------------- media
+
+/** `<project>/.telegram/inbox`, created on demand and kept out of the project's git status. */
+function inboxFor(project: string): string {
+  const dir = path.resolve(project, app.projectInbox);
+  if (!insideRoot(dir)) throw new Error(`PROJECT_INBOX points outside PROJECTS_ROOT: ${dir}`);
+  fs.mkdirSync(dir, { recursive: true });
+  try {
+    ensureGitExclude(project, app.projectInbox);
+  } catch (e: any) {
+    log(`could not update .git/info/exclude: ${e.message}`);
+  }
+  return dir;
+}
+
+function saveToInbox(project: string, name: string, bytes: Uint8Array): string {
+  const dir = inboxFor(project);
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
+  const target = path.join(dir, `${stamp}-${name}`);
+  fs.writeFileSync(target, bytes);
+  return target;
+}
+
+async function downloadMedia(media: MediaRef): Promise<Uint8Array> {
+  const limit = app.maxDownloadMb * MB;
+  if (media.file.file_size && media.file.file_size > limit) {
+    throw new Error(`${media.name} is ${sizeLabel(media.file.file_size)}; bots can only download up to ${app.maxDownloadMb} MB.`);
+  }
+  const info = await tg.getFile(media.file.file_id);
+  if (!info.file_path) throw new Error('Telegram did not return a file path.');
+  const bytes = await tg.downloadFile(info.file_path);
+  if (bytes.length > limit) throw new Error(`${media.name} is ${sizeLabel(bytes.length)}, over the ${app.maxDownloadMb} MB limit.`);
+  return bytes;
+}
+
+/** Build the prompt for a media message: image block, embedded text, or a workspace link. */
+async function buildPromptFromMedia(media: MediaRef, caption: string): Promise<PromptInput | null> {
+  const cid = chatId!;
+  const project = current!.cwd;
+
+  if (media.kind === 'voice' || media.kind === 'audio') return voicePrompt(media, caption);
+
+  const bytes = await downloadMedia(media);
+  const ext = IMAGE_MIMES.get(media.mimeType);
+  const name = safeName(media.name, ext ? `.${ext}` : '');
+  const abs = saveToInbox(project, name, bytes);
+  const rel = path.relative(project, abs);
+  const attachments: PromptAttachment[] = [];
+  let how: string;
+
+  if (media.kind === 'image') {
+    if (!IMAGE_MIMES.has(media.mimeType)) {
+      throw new Error(`Images must be png, jpeg, gif or webp — this one is ${media.mimeType}.`);
+    }
+    if (bytes.length > MAX_IMAGE_BYTES) {
+      throw new Error(`Vibe accepts at most 10 MB per image; this one is ${sizeLabel(bytes.length)}.`);
+    }
+    attachments.push({ kind: 'image', mimeType: media.mimeType, data: Buffer.from(bytes).toString('base64') });
+    how = 'sent to the model as an image';
+  } else if (isTextish(media.mimeType, name) && bytes.length <= EMBED_MAX_BYTES) {
+    attachments.push({ kind: 'text', uri: `file://${abs}`, mimeType: media.mimeType, text: Buffer.from(bytes).toString('utf8') });
+    how = 'embedded in the prompt';
+  } else {
+    attachments.push({ kind: 'resource', uri: `file://${abs}`, name, mimeType: media.mimeType, size: bytes.length });
+    how = 'linked — open it in the workspace';
+  }
+
+  await tg.sendMessage(cid, `📎 <code>${esc(rel)}</code> · ${sizeLabel(bytes.length)} · ${esc(how)}`);
+  const body = [caption, `[attached: ${rel}]`].filter(Boolean).join('\n\n');
+  return { text: body, attachments };
+}
+
+/** Voice note (or audio file) → transcript → prompt. Transcription happens on the bot side. */
+async function voicePrompt(media: MediaRef, caption: string): Promise<PromptInput | null> {
+  const cid = chatId!;
+  const project = current!.cwd;
+  const stt = {
+    apiKey: app.mistralApiKey,
+    model: app.sttModel,
+    language: app.sttLanguage,
+    ffmpegBin: app.ffmpegBin,
+  };
+  if (!sttEnabled(stt)) {
+    await tg.sendMessage(cid, '🎙 Voice notes are off: set <code>MISTRAL_API_KEY</code> in <code>.env</code> and restart.');
+    return null;
+  }
+  if (media.file.duration && media.file.duration > app.sttMaxSec) {
+    await tg.sendMessage(cid, `🎙 Too long: ${media.file.duration}s (limit ${app.sttMaxSec}s).`);
+    return null;
+  }
+
+  const bytes = await downloadMedia(media);
+  let text: string;
+  try {
+    text = await transcribe(bytes, media.kind === 'voice' ? 'voice.oga' : safeName(media.name), stt);
+  } catch (e: any) {
+    await tg.sendMessage(cid, `🎙 ${esc(e.message)}`);
+    return null;
+  }
+  if (!text) {
+    await tg.sendMessage(cid, '🎙 Nothing was heard in that recording.');
+    return null;
+  }
+
+  // Music or an audio file also stays on disk; a voice note only becomes text.
+  const extra: string[] = [];
+  if (media.kind === 'audio') {
+    const abs = saveToInbox(project, safeName(media.name, '.m4a'), bytes);
+    extra.push(`[attached: ${path.relative(project, abs)}]`);
+  }
+  await tg.sendMessage(cid, `🎙 ${esc(text)}`);
+  if (!app.sttAutoPrompt) return null;
+  return { text: [caption, text, ...extra].filter(Boolean).join('\n\n') };
+}
+
+/** Upload one local file: images as photos, everything else as a document. */
+async function sendLocalFile(cid: number, project: string, abs: string): Promise<boolean> {
+  const bytes = new Uint8Array(fs.readFileSync(abs));
+  const name = path.basename(abs);
+  const mimeType = mimeOf(name);
+  const caption = `📎 <code>${esc(path.relative(project, abs))}</code> · ${sizeLabel(bytes.length)}`;
+  const photo = IMAGE_MIMES.has(mimeType);
+  await tg.sendChatAction(cid, photo ? 'upload_photo' : 'upload_document').catch(() => {});
+  const upload: TgUpload = { name, bytes, mimeType };
+  if (photo) await tg.sendPhoto(cid, upload, caption);
+  else await tg.sendDocument(cid, upload, caption);
+  return true;
+}
+
+/** After a turn: send the files the agent wrote, bounded and filtered. */
+async function autoSendFiles(cid: number, project: string, files: string[]): Promise<void> {
+  if (!app.autoSend || !files.length) return;
+  if (state.get(cid).autoSend === false) return;
+  const inbox = path.resolve(project, app.projectInbox);
+  let sent = 0;
+  for (const file of files) {
+    if (sent >= app.autoSendMax) {
+      log(`autosend capped at ${app.autoSendMax} files for this turn`);
+      break;
+    }
+    if (!file.startsWith(`${project}${path.sep}`) || !insideRoot(file)) continue;
+    if (file.startsWith(`${inbox}${path.sep}`)) continue;
+    if (AUTO_SEND_IGNORE.some((re) => re.test(file))) continue;
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(file);
+    } catch {
+      continue;
+    }
+    if (!stat.isFile() || stat.size === 0 || stat.size > app.autoSendMaxMb * MB) continue;
+    try {
+      if (await sendLocalFile(cid, project, file)) sent += 1;
+    } catch (e: any) {
+      log(`could not send ${file}: ${e.message}`);
+    }
+  }
+}
+
+/** `/send <path>`: resolve inside the project, refuse anything outside the root. */
+async function sendPath(cid: number, arg: string): Promise<void> {
+  if (!current) return void (await tg.sendMessage(cid, 'No project open. Use /projects first.'));
+  const raw = arg.trim();
+  if (!raw) return void (await tg.sendMessage(cid, 'Usage: <code>/send &lt;path&gt;</code>'));
+  const abs = path.resolve(current.cwd, raw);
+  if (!insideRoot(abs)) {
+    return void (await tg.sendMessage(cid, `Refused: <code>${esc(abs)}</code> is outside\n<code>${esc(app.projectsRoot)}</code>`));
+  }
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(abs);
+  } catch {
+    return void (await tg.sendMessage(cid, `Not found: <code>${esc(abs)}</code>`));
+  }
+  if (!stat.isFile()) return void (await tg.sendMessage(cid, `<code>${esc(abs)}</code> is not a file.`));
+  if (stat.size > app.sendMaxMb * MB) {
+    return void (await tg.sendMessage(cid, `Too big: ${sizeLabel(stat.size)} (limit ${app.sendMaxMb} MB).`));
+  }
+  try {
+    await sendLocalFile(cid, current.cwd, abs);
+  } catch (e: any) {
+    await tg.sendMessage(cid, `⚠️ ${esc(e.message)}`);
+  }
+}
+
 // ---------------------------------------------------------------- commands
+
+async function showMenu(cid: number, html: string): Promise<void> {
+  menuShown.add(String(cid));
+  if (menuHiddenFor(cid)) state.patch(cid, { menuHidden: false });
+  pushedGauge = gaugeLabel();
+  await tg
+    .sendWithReply(cid, html, menuRows(), { placeholder: PLACEHOLDER })
+    .catch((e: Error) => log(`menu failed: ${e.message}`));
+}
+
+async function hideMenu(cid: number): Promise<void> {
+  state.patch(cid, { menuHidden: true });
+  menuShown.delete(String(cid));
+  await tg.hideReplyKeyboard(cid, '⌨️ Menu hidden. /menu brings it back.').catch(() => undefined);
+}
+
+/** The gauge label currently sitting under the input field, so we only push real changes. */
+let pushedGauge = '';
+
+/** Redraw the gauge button if its label changed. Silent: it leaves no message behind. */
+async function refreshGauge(cid: number | null = chatId): Promise<void> {
+  if (!cid || !menuShown.has(String(cid)) || menuHiddenFor(cid)) return;
+  const label = gaugeLabel();
+  if (label === pushedGauge) return;
+  pushedGauge = label;
+  await tg
+    .refreshReplyKeyboard(cid, menuRows(), { placeholder: PLACEHOLDER })
+    .catch((e: Error) => log(`gauge refresh failed: ${e.message}`));
+}
 
 async function onCommand(cmd: string, arg: string) {
   const cid = chatId!;
@@ -145,7 +600,19 @@ async function onCommand(cmd: string, arg: string) {
   switch (cmd) {
     case '/start':
     case '/help':
-      return void (await tg.sendMessage(cid, HELP));
+      if (menuHiddenFor(cid)) return void (await tg.sendMessage(cid, HELP));
+      return void (await showMenu(cid, HELP));
+
+    case '/menu':
+      if (arg === 'off' || arg === 'hide') return void (await hideMenu(cid));
+      return void (
+        await showMenu(
+          cid,
+          current
+            ? `<b>${esc(path.basename(current.cwd))}</b>\n<i>${esc(current.contextLine())}</i>`
+            : `No project open yet — <b>📁 Projects</b> to start.`,
+        )
+      );
 
     case '/projects':
       return void (await projectMenu(0));
@@ -161,12 +628,34 @@ async function onCommand(cmd: string, arg: string) {
     case '/new':
       return void (await newSessionHere());
 
-    case '/stop':
-      current?.stop();
-      return void (await tg.sendMessage(cid, '🛑 Cancel requested.'));
+    case '/stop': {
+      if (!current) return void (await tg.sendMessage(cid, '🛑 Nothing is running.'));
+      if (!current.isAlive()) return void (await dropDeadAgent(current.deadReason() ?? 'agent gone'));
+      if (!current.busy) {
+        current.stop();
+        return void (await tg.sendMessage(cid, '🛑 Nothing is running.'));
+      }
+      await tg.sendMessage(cid, '🛑 Cancelling…');
+      const graceful = await current.forceStop();
+      if (!graceful) {
+        // The turn never let go: its process is gone, so drop it and let the next message restart.
+        if (current && current.isAlive()) await dropDeadAgent('turn ignored the cancel');
+        return void (await tg.sendMessage(cid, '💀 The stuck agent was killed. Send your message again to restart it.'));
+      }
+      return void (await tg.sendMessage(cid, '🛑 Cancelled.'));
+    }
 
     case '/status':
       return void (await tg.sendMessage(cid, statusText()));
+
+    case '/send':
+      return void (await sendPath(cid, arg));
+
+    case '/autosend': {
+      const wanted = arg === 'on' ? true : arg === 'off' ? false : (state.get(cid).autoSend ?? app.autoSend);
+      if (arg === 'on' || arg === 'off') state.patch(cid, { autoSend: arg === 'on' });
+      return void (await tg.sendMessage(cid, `Auto-send files: <b>${wanted ? 'on' : 'off'}</b>`));
+    }
 
     case '/context':
       return void (await tg.sendMessage(cid, `<i>${esc(current?.contextLine() ?? 'no session')}</i>`));
@@ -410,6 +899,7 @@ async function openSession(s: SessionSummary) {
   state.patch(cid, { cwd, sessionId: s.sessionId });
   await tg.editMarkup(cid, notice, undefined, `<i>restored</i>`);
   await postRecap(resumed, s);
+  await refreshGauge();
   await trustPrompt(session);
 }
 
@@ -444,6 +934,7 @@ async function newSessionHere() {
   if (app.startMode) await current.setMode(app.startMode).catch(() => undefined);
   state.patch(cid, { cwd: current.cwd, sessionId: current.sessionId ?? undefined });
   await tg.sendMessage(cid, `🆕 New session in <b>${esc(path.basename(current.cwd))}</b>\n<i>${esc(current.contextLine())}</i>`);
+  await refreshGauge();
   await trustPrompt(current);
 }
 
@@ -499,7 +990,7 @@ async function configMenu(configId: string, title: string) {
 
 // ---------------------------------------------------------------- callbacks
 
-async function onCallback(cb: NonNullable<import('./telegram.ts').TgUpdate['callback_query']>) {
+async function onCallback(cb: NonNullable<TgUpdate['callback_query']>) {
   if (!app.allowedUserIds.includes(String(cb.from.id))) {
     await tg.answerCallback(cb.id, 'Not allowed');
     return;
@@ -526,12 +1017,42 @@ function ago(iso: string): string {
   return `${days}d ago`;
 }
 
-process.on('SIGINT', () => {
+/**
+ * If the process died while a turn was running, say so as soon as it is back: the user should
+ * never have to prompt first to learn that their request was cut off.
+ */
+async function reportInterruptedTurn(cid: number): Promise<void> {
+  const saved = state.get(cid);
+  if (!saved.turnStartedAt) return;
+  const when = ago(saved.turnStartedAt);
+  const project = saved.cwd ? ` in <b>${esc(path.basename(saved.cwd))}</b>` : '';
+  state.patch(cid, { turnStartedAt: undefined });
+  log(`turn interrupted by a restart (started ${when}); notifying chat ${cid}`);
+  await tg
+    .sendMessage(
+      cid,
+      [
+        '⚠️ <b>Turn sebelumnya terputus</b>',
+        `Bot restart saat turn masih jalan${project} — mulai ${esc(when)}.`,
+        'Sesi tetap tersimpan, tapi jawabannya tidak pernah selesai. Kirim ulang pesanmu kalau mau dilanjutkan.',
+      ].join('\n'),
+    )
+    .catch(() => undefined);
+}
+
+/** Stop the poller and every agent process, so no session lease is left behind. */
+async function shutdown(signal: string) {
+  log(`${signal} received, stopping`);
   ac.abort();
   current?.stop();
-  pool.shutdown();
+  // Wait for the agents: exiting at once leaves vibe-acp behind and systemd has to SIGKILL the
+  // cgroup after its timeout.
+  await pool.stopAll().catch(() => undefined);
   process.exit(0);
-});
+}
+
+process.on('SIGINT', () => void shutdown('SIGINT'));
+process.on('SIGTERM', () => void shutdown('SIGTERM'));
 
 main().catch((e) => {
   console.error(e);
