@@ -106,7 +106,7 @@ Recommendation: **B**, with A as a setting (`PROJECT_OPEN_MODE=last|ask`), becau
 ```json
 {
   "chats": {
-    "123456789": { "cwd": "/home/fadhil/porto", "sessionId": "…", "recent": ["/home/fadhil/porto", "/home/fadhil/src/vibe-telegram"] }
+    "123456789": { "cwd": "/home/fadhil/porto", "sessionId": "…", "recent": ["/home/fadhil/porto", "/home/fadhil/vibe-project/vibe-telegram"] }
   }
 }
 ```

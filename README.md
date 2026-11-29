@@ -56,7 +56,7 @@ tasks, multi-user. Add them only when the minimal version feels limiting.
 ## Setup
 
 ```bash
-git clone <this repo> ~/src/vibe-telegram && cd ~/src/vibe-telegram
+git clone <this repo> ~/vibe-project/vibe-telegram && cd ~/vibe-project/vibe-telegram
 cp .env.example .env      # then edit it: token, your user id, workdir
 set -a; . ./.env; set +a  # or use your shell/systemd EnvironmentFile
 npm start
@@ -74,8 +74,8 @@ Description=Vibe Telegram bridge
 After=network-online.target
 
 [Service]
-WorkingDirectory=%h/src/vibe-telegram
-EnvironmentFile=%h/src/vibe-telegram/.env
+WorkingDirectory=%h/vibe-project/vibe-telegram
+EnvironmentFile=%h/vibe-project/vibe-telegram/.env
 ExecStart=/usr/bin/env node src/main.ts
 Restart=always
 RestartSec=3
