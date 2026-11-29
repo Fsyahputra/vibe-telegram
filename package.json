@@ -15,6 +15,7 @@
     "smoke:flush": "node scripts/smoke-flush.ts",
     "smoke:background": "node scripts/smoke-background.ts",
     "smoke:format": "node scripts/smoke-format.ts",
+    "smoke:commands": "node scripts/smoke-commands.ts",
     "start:forever": "bash scripts/supervise.sh"
   },
   "devDependencies": {

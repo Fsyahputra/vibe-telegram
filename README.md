@@ -94,6 +94,7 @@ Several projects can work at the same time; only the one you are looking at writ
 | **Plan mode** | `/plan` — swaps to the read-only agent profile (`plan-readonly`) |
 | **Context gauge** | on the `📊` button, self-updating; `/context` and the footer of every answer print the same numbers |
 | New conversation / cancel | `/new`, `/stop` · `/stop all` · `/stop <project>` |
+| Commands that need an idle session | `/new`, `/model`, `/thinking`, `/mode`, `/plan`, `/agent` refuse to run under a live turn and offer ⏹ stop / 📁 pindah project / ✨ new session instead. The other commands (`/status`, `/context`, `/projects`, `/sessions`, `/send`, `/menu`, `/stop`, `/trust`, `/cd`, `/autosend`) work at any time — one table in `src/commands.ts` decides, and it also feeds the ☰ menu |
 | Projects | `/projects`, `/cd` — folders inside `PROJECTS_ROOT` only |
 | Sessions | `/sessions [all]`, resume with recap |
 
@@ -198,6 +199,7 @@ node scripts/smoke-question.ts    # multi-question wizard, multi-select, free te
 node scripts/smoke-flush.ts       # 429 backoff, no duplicate live message (offline)
 node scripts/smoke-background.ts  # background turns, resume, held question, eviction (offline)
 node scripts/smoke-format.ts      # answer formatting: tables, inline code, bold, headings (offline)
+node scripts/smoke-commands.ts    # command table: names, busy policy, registration (offline)
 ```
 
 ## ACP surface Vibe actually offers (verified against `vibe-acp` 3.1.5)

@@ -37,6 +37,7 @@ import {
   type SessionSummary,
 } from './session.ts';
 import { ProjectPool } from './pool.ts';
+import { COMMANDS, needsIdle, telegramCommands } from './commands.ts';
 import { StateStore } from './state.ts';
 
 const tg = new Telegram(app.token);
@@ -127,6 +128,11 @@ const HELP = [
   '/model · /thinking · /mode · /agent · /plan',
   '/context · /status · /stop · /trust',
   '',
+  '<b>While a turn runs</b>',
+  '/status · /context · /projects · /sessions · /send · /menu are safe.',
+  '/new · /model · /thinking · /mode · /plan · /agent change the session,',
+  'so they wait: the bot offers stop, pindah project, or a new session.',
+  '',
   '<b>Menu</b>',
   '/menu — show the buttons under the input field',
   '/menu off — hide them',
@@ -167,27 +173,6 @@ function commandForButton(text: string): string | undefined {
   return BUTTON_COMMANDS.get(text);
 }
 
-// What Telegram shows behind the ☰ / slash menu.
-const COMMANDS: { command: string; description: string }[] = [
-  { command: 'projects', description: 'Pick a project folder (or create one)' },
-  { command: 'sessions', description: 'Saved conversations of this project' },
-  { command: 'new', description: 'Start a fresh conversation' },
-  { command: 'model', description: 'Switch model' },
-  { command: 'thinking', description: 'Switch reasoning effort' },
-  { command: 'mode', description: 'Switch approval mode' },
-  { command: 'plan', description: 'Toggle read-only plan mode' },
-  { command: 'agent', description: 'Switch agent profile' },
-  { command: 'context', description: 'Context gauge for this session' },
-  { command: 'send', description: 'Send a file from the project to this chat' },
-  { command: 'autosend', description: 'Auto-send files the agent writes (on/off)' },
-  { command: 'status', description: 'Project, session, model, mode' },
-  { command: 'stop', description: 'Cancel a running turn (all, or a project name)' },
-  { command: 'trust', description: 'Re-open the folder trust prompt' },
-  { command: 'cd', description: 'Open a project by path' },
-  { command: 'menu', description: 'Show or hide the button menu' },
-  { command: 'help', description: 'How this bot works' },
-];
-
 const menuShown = new Set<string>();
 
 function menuHiddenFor(cid: number): boolean {
@@ -202,7 +187,7 @@ async function main() {
     log(`last project for chat ${allowedChat()}: ${saved.cwd} (opened on first message)`);
   }
   await tg
-    .setMyCommands(COMMANDS)
+    .setMyCommands(telegramCommands())
     .then(() => log(`registered ${COMMANDS.length} commands in the ☰ menu`))
     .catch((e: Error) => log(`setMyCommands failed: ${e.message}`));
 
@@ -681,9 +666,61 @@ async function hideMenu(cid: number): Promise<void> {
   await tg.hideReplyKeyboard(cid, '⌨️ Menu hidden. /menu brings it back.').catch(() => undefined);
 }
 
+/**
+ * A session command arrived while the agent is still working. There is one turn at a time, so the
+ * choice is explicit: stop that turn, go somewhere else, or start a fresh session there.
+ */
+async function busyGuard(cid: number, cmd: string, arg: string): Promise<void> {
+  const session = current!;
+  const name = path.basename(session.cwd);
+  const running = session.runningTool();
+
+  const stopThenRun = registry.add(async () => {
+    if (!(await stopForCommand(cid, session))) return;
+    await onCommand(cmd, arg);
+  });
+  const moveOn = registry.add(async () => projectMenu(0));
+  const freshSession = registry.add(async () => {
+    if (!(await stopForCommand(cid, session))) return;
+    current = session;
+    await newSessionHere();
+  });
+
+  await sendPlain(
+    cid,
+    [
+      `⏳ <b>${esc(name)}</b> masih mengerjakan turn${running ? ` · <i>${esc(running)}</i>` : ''}`,
+      `<code>${esc(cmd)}</code> mengubah sesi, jadi tidak bisa dipakai sekarang.`,
+      '',
+      '<i>Pilih jalan keluarnya:</i>',
+    ].join('\n'),
+    [
+      [{ text: '⏹ Stop, lalu jalankan', callback_data: `cb:${stopThenRun}:stop` }],
+      [{ text: '📁 Pindah project', callback_data: `cb:${moveOn}:open` }],
+      [{ text: '✨ New session di sini', callback_data: `cb:${freshSession}:new` }],
+    ],
+  );
+}
+
+/** Stop the turn for a queued command. Returns false when the agent had to be killed. */
+async function stopForCommand(cid: number, session: VibeSession): Promise<boolean> {
+  const name = path.basename(session.cwd);
+  await sendPlain(cid, `🛑 Menghentikan turn di <b>${esc(name)}</b>…`);
+  const graceful = await session.forceStop();
+  if (graceful) return true;
+  if (session.isAlive()) await dropDeadAgent(session, 'turn ignored the cancel');
+  else if (current === session) current = null;
+  await sendPlain(cid, `💀 Turn di <b>${esc(name)}</b> tidak mau berhenti, agentnya saya matikan. Kirim ulang perintahnya.`);
+  return false;
+}
+
 async function onCommand(cmd: string, arg: string) {
   const cid = chatId!;
   if (!current) await restoreLastProject();
+
+  // A command that changes the session cannot run under a live turn: offer the way out instead of
+  // failing deep inside ACP with "a turn is already running".
+  if (current?.busy && needsIdle(cmd)) return void (await busyGuard(cid, cmd, arg));
 
   switch (cmd) {
     case '/start':
