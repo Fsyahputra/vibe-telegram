@@ -1,0 +1,19 @@
+{
+  "name": "vibe-telegram",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Minimal Telegram client for Mistral Vibe over ACP: prompts, approvals, model/mode/thinking/plan switching, context gauge.",
+  "engines": {
+    "node": ">=22.6"
+  },
+  "scripts": {
+    "start": "node src/main.ts",
+    "probe": "node scripts/probe.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
+  }
+}

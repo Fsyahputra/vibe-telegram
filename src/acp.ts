@@ -1,0 +1,171 @@
+// Minimal ACP (Agent Client Protocol) client for `vibe-acp`.
+// JSON-RPC 2.0, one JSON object per line, agent side speaks stdio.
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+
+export type Json = Record<string, any>;
+export type SessionUpdate = Json & { sessionUpdate: string };
+
+export type PermissionRequest = {
+  sessionId: string;
+  toolCall: { toolCallId: string; title?: string; kind?: string; status?: string; rawInput?: any; content?: any[] };
+  options: { optionId: string; name: string; kind: 'allow_once' | 'allow_always' | 'reject_once' | 'reject_always' }[];
+};
+
+export type ElicitationRequest = Json;
+
+export type AcpHandlers = {
+  onUpdate: (update: SessionUpdate) => void;
+  /** Resolve with `{ outcome: { outcome: 'selected', optionId } }` or `{ outcome: { outcome: 'cancelled' } }`. */
+  onPermission: (req: PermissionRequest) => Promise<Json>;
+  /** Resolve with `{ action: 'accept', content }`, `{ action: 'decline' }` or `{ action: 'cancel' }`. */
+  onElicitation: (req: ElicitationRequest) => Promise<Json>;
+  onLog?: (line: string) => void;
+};
+
+type Pending = { resolve: (v: any) => void; reject: (e: Error) => void };
+
+export class Acp {
+  private proc: ChildProcessWithoutNullStreams;
+  private buf = '';
+  private nextId = 1;
+  private pending = new Map<number, Pending>();
+
+  private handlers: AcpHandlers;
+
+  constructor(cwd: string, bin: string, handlers: AcpHandlers) {
+    this.handlers = handlers;
+    this.proc = spawn(bin, [], { cwd, stdio: ['pipe', 'pipe', 'pipe'], env: process.env });
+    this.proc.stdout.setEncoding('utf8');
+    this.proc.stdout.on('data', (chunk: string) => this.onData(chunk));
+    this.proc.stderr.setEncoding('utf8');
+    this.proc.stderr.on('data', (d: string) => {
+      for (const line of d.split('\n')) if (line.trim()) this.log(`agent: ${line.trim()}`);
+    });
+    this.proc.on('exit', (code, signal) => this.log(`agent exited code=${code} signal=${signal}`));
+  }
+
+  private log(line: string) {
+    this.handlers.onLog?.(line);
+  }
+
+  private send(msg: Json) {
+    this.proc.stdin.write(JSON.stringify(msg) + '\n');
+  }
+
+  private onData(chunk: string) {
+    this.buf += chunk;
+    let i: number;
+    while ((i = this.buf.indexOf('\n')) >= 0) {
+      const line = this.buf.slice(0, i).trim();
+      this.buf = this.buf.slice(i + 1);
+      if (line) this.onLine(line);
+    }
+  }
+
+  private onLine(line: string) {
+    let msg: Json;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      this.log(`non-json from agent: ${line.slice(0, 200)}`);
+      return;
+    }
+
+    // Request from the agent (we are the client).
+    if (msg.id !== undefined && msg.method) {
+      this.respond(msg.method, msg.id, msg.params ?? {});
+      return;
+    }
+    // Response to one of our requests.
+    if (msg.id !== undefined) {
+      const p = this.pending.get(msg.id);
+      this.pending.delete(msg.id);
+      if (!p) return;
+      msg.error ? p.reject(new Error(msg.error.message ?? JSON.stringify(msg.error))) : p.resolve(msg.result);
+      return;
+    }
+    // Notification.
+    if (msg.method === 'session/update') {
+      const update = msg.params?.update as SessionUpdate | undefined;
+      if (update) this.handlers.onUpdate(update);
+      return;
+    }
+    this.log(`notification ${msg.method}`);
+  }
+
+  private respond(method: string, id: number, params: Json) {
+    const reply = (result: Json) => this.send({ jsonrpc: '2.0', id, result });
+    const fail = (message: string) => this.send({ jsonrpc: '2.0', id, error: { code: -32601, message } });
+
+    if (method === 'session/request_permission') {
+      this.handlers
+        .onPermission(params as PermissionRequest)
+        .then(reply)
+        .catch((e) => {
+          this.log(`permission handler failed: ${e.message}`);
+          reply({ outcome: { outcome: 'cancelled' } });
+        });
+      return;
+    }
+    if (method === 'elicitation/create') {
+      this.handlers
+        .onElicitation(params)
+        .then(reply)
+        .catch((e) => {
+          this.log(`elicitation handler failed: ${e.message}`);
+          reply({ action: 'decline' });
+        });
+      return;
+    }
+    if (method === 'fs/read_text_file' || method === 'fs/write_text_file' || method.startsWith('terminal/')) {
+      // We advertise no fs/terminal capabilities; refuse rather than hang.
+      fail(`${method} is not supported by this client`);
+      return;
+    }
+    fail(`unknown client method ${method}`);
+  }
+
+  request<T = any>(method: string, params: Json): Promise<T> {
+    const id = this.nextId++;
+    return new Promise<T>((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.send({ jsonrpc: '2.0', id, method, params });
+    });
+  }
+
+  notify(method: string, params: Json) {
+    this.send({ jsonrpc: '2.0', method, params });
+  }
+
+  async initialize() {
+    return this.request('initialize', {
+      protocolVersion: 1,
+      clientCapabilities: { elicitation: { form: {} } },
+      clientInfo: { name: 'vibe-telegram', version: '0.1.0' },
+    });
+  }
+
+  async newSession(cwd: string) {
+    return this.request('session/new', { cwd, mcpServers: [] });
+  }
+
+  async setConfigOption(sessionId: string, configId: string, value: string) {
+    return this.request('session/set_config_option', { sessionId, configId, value });
+  }
+
+  async setMode(sessionId: string, modeId: string) {
+    return this.request('session/set_mode', { sessionId, modeId });
+  }
+
+  async prompt(sessionId: string, text: string) {
+    return this.request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
+  }
+
+  cancel(sessionId: string) {
+    this.notify('session/cancel', { sessionId });
+  }
+
+  kill() {
+    this.proc.kill('SIGTERM');
+  }
+}
