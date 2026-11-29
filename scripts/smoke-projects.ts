@@ -25,7 +25,7 @@ const quiet = () => undefined;
 
 const pool = new ProjectPool({
   bin: process.env.VIBE_BIN ?? 'vibe-acp',
-  ports,
+  ports: () => ports,
   registry: new CallbackRegistry(),
   log: quiet,
   maxProjects: 2,

@@ -18,7 +18,15 @@ import {
   sizeLabel,
   type MediaRef,
 } from './media.ts';
-import { CallbackRegistry, VibeSession, type PromptAttachment, type PromptInput, type Replay, type SessionSummary } from './session.ts';
+import {
+  CallbackRegistry,
+  VibeSession,
+  renderMarkdownish,
+  type PromptAttachment,
+  type PromptInput,
+  type Replay,
+  type SessionSummary,
+} from './session.ts';
 import { ProjectPool } from './pool.ts';
 import { StateStore } from './state.ts';
 
@@ -63,13 +71,17 @@ function agentMcpServers(cwd: string): Record<string, unknown>[] {
 
 const pool = new ProjectPool({
   bin: app.vibeBin,
-  ports: {
+  // One ports object per project: a session streams into this chat only while the chat is
+  // looking at that project. Everything else is silent until it reports a summary or needs
+  // an approval.
+  ports: (cwd) => ({
     send: (html, keyboard) => tg.sendMessage(chatId!, html, keyboard),
     edit: (id, html, keyboard) => tg.editMessage(chatId!, id, html, keyboard),
     editMarkup: (id, keyboard, html) => tg.editMarkup(chatId!, id, keyboard, html),
     streamIntervalMs: app.streamIntervalMs,
-    mcpServers: (cwd) => agentMcpServers(cwd),
-  },
+    mcpServers: () => agentMcpServers(cwd),
+    focused: () => current?.cwd === cwd,
+  }),
   registry,
   log,
   maxProjects: app.maxProjects,
@@ -88,6 +100,7 @@ const HELP = [
   '<b>Sessions</b>',
   '/sessions — saved conversations of this project',
   '/sessions all — across every project',
+  '/stop all — cancel every turn that is still running',
   '/new — start a fresh conversation',
   '',
   '<b>Files</b>',
@@ -95,6 +108,11 @@ const HELP = [
   '<code>PROJECT_INBOX</code>, default <code>.telegram/inbox</code>)',
   '/send &lt;path&gt; — push a project file back to this chat',
   '/autosend on|off — files the agent writes are sent automatically',
+  '',
+  '<b>Background turns</b>',
+  'Only the project on screen streams. Switch away and its turn keeps',
+  'running silently, then reports one summary with a button to open it.',
+  'Approvals still break through; questions wait until you open the project.',
   '',
   '<b>Controls</b>',
   '/model · /thinking · /mode · /agent · /plan',
@@ -154,7 +172,7 @@ const COMMANDS: { command: string; description: string }[] = [
   { command: 'send', description: 'Send a file from the project to this chat' },
   { command: 'autosend', description: 'Auto-send files the agent writes (on/off)' },
   { command: 'status', description: 'Project, session, model, mode' },
-  { command: 'stop', description: 'Cancel the running turn' },
+  { command: 'stop', description: 'Cancel a running turn (all, or a project name)' },
   { command: 'trust', description: 'Re-open the folder trust prompt' },
   { command: 'cd', description: 'Open a project by path' },
   { command: 'menu', description: 'Show or hide the button menu' },
@@ -275,11 +293,11 @@ async function onMessage(msg: TgMessage) {
     return;
   }
   if (current.busy) {
-    if (!current.isAlive()) return void (await dropDeadAgent(current.deadReason() ?? 'agent gone'));
-    await tg.sendMessage(chatId, '⏳ Still working. Send /stop to cancel.');
+    if (!current.isAlive()) return void (await dropDeadAgent(current, current.deadReason() ?? 'agent gone'));
+    await tg.sendMessage(chatId, '⏳ Still working in this project. Send /stop to cancel.' + runningHint());
     return;
   }
-  if (!current.isAlive()) return void (await dropDeadAgent(current.deadReason() ?? 'agent gone'));
+  if (!current.isAlive()) return void (await dropDeadAgent(current, current.deadReason() ?? 'agent gone'));
   if (!current.sessionId) {
     await tg.sendMessage(chatId, 'No session in this project yet 👇');
     await sessionMenu(undefined, 0);
@@ -313,8 +331,12 @@ async function runTurn(session: VibeSession, input: PromptInput | string, msg: T
   await tg.react(cid, mid, '👀').catch(() => {});
   void tg.sendChatAction(cid, 'typing').catch(() => {});
   // Telegram drops the "typing…" state after ~5s and whenever the bot sends or edits a message,
-  // so re-arm it every 3s for as long as the turn runs.
-  const typing = setInterval(() => void tg.sendChatAction(cid, 'typing').catch(() => {}), 3000);
+  // so re-arm it every 3s for as long as the turn runs — but only while its project is on
+  // screen, otherwise the chat claims to be working on something you cannot see.
+  const typing = setInterval(() => {
+    if (current?.cwd !== session.cwd) return;
+    void tg.sendChatAction(cid, 'typing').catch(() => {});
+  }, 3000);
   state.patch(cid, { turnStartedAt: new Date().toISOString() });
   try {
     await session.prompt(input);
@@ -323,7 +345,7 @@ async function runTurn(session: VibeSession, input: PromptInput | string, msg: T
     log(`prompt failed: ${e.message}`);
     await tg.react(cid, mid, '😵').catch(() => {});
     if (/agent (exited|unavailable|process is not running|stdin is closed)/i.test(e.message)) {
-      await dropDeadAgent(e.message);
+      await dropDeadAgent(session, e.message);
     } else if (/session is already open|a turn is already running/i.test(e.message)) {
       // The session is held by another Vibe client (a terminal, for example).
       await tg.sendMessage(
@@ -335,33 +357,64 @@ async function runTurn(session: VibeSession, input: PromptInput | string, msg: T
     }
   } finally {
     clearInterval(typing);
-    state.patch(cid, { turnStartedAt: undefined });
-    // Files the agent wrote go out after the turn, never in the middle of the stream.
-    await autoSendFiles(cid, session.cwd, session.takeTouchedFiles()).catch((e: Error) =>
-      log(`autosend failed: ${e.message}`),
-    );
+    // Keep the marker while another project is still working, so a crash can still report it.
+    if (!runningSessions().length) state.patch(cid, { turnStartedAt: undefined });
+    // A turn that ran while another project was on screen left no trace in the chat: say what
+    // happened, once, instead of streaming it. Its files stay on disk, unsent.
+    const quiet = session.wasBackgrounded || current?.cwd !== session.cwd;
+    const touched = session.takeTouchedFiles();
+    if (quiet) {
+      if (touched.length) log(`${touched.length} file(s) written in the background, not sent`);
+      await postBackgroundSummary(cid, session);
+    } else {
+      // Files the agent wrote go out after the turn, never in the middle of the stream.
+      await autoSendFiles(cid, session.cwd, touched).catch((e: Error) => log(`autosend failed: ${e.message}`));
+    }
     // The gauge on the button only moves when a turn ends, so push it then.
     await refreshGauge();
   }
 }
 
-/** Forget a project whose agent process died, so the next message starts a fresh one. */
-async function dropDeadAgent(reason: string): Promise<void> {
-  const cid = chatId!;
-  const dead = current;
-  current = null;
-  if (dead) {
-    await pool.stop(dead.cwd).catch(() => undefined);
-    const saved = state.get(cid);
-    if (saved.sessionId) state.patch(cid, { cwd: dead.cwd, sessionId: saved.sessionId });
-    log(`dropped dead agent in ${dead.cwd}: ${reason}`);
+/**
+ * What the chat gets when a turn ends in a project it was not looking at: the head of the reply,
+ * the gauge, and one button per project it can open. The rest is still there when it is opened.
+ */
+async function postBackgroundSummary(cid: number, session: VibeSession): Promise<void> {
+  const name = path.basename(session.cwd);
+  const text = session.answerText();
+  const lines = [`📬 <b>${esc(name)}</b> · turn selesai`, ''];
+  if (text) {
+    const cut = text.length > 600 ? `${text.slice(0, 600)}…` : text;
+    lines.push(renderMarkdownish(cut), '');
+  } else {
+    lines.push('<i>no text answer</i>', '');
   }
+  lines.push(`<i>${esc(session.contextLine())}</i>`);
+  const open = registry.add(async () => {
+    await attachProject(session.cwd);
+  });
+  await tg
+    .sendMessage(cid, lines.join('\n'), [
+      [{ text: `↩ Buka ${name}`.slice(0, 60), callback_data: `cb:${open}:open` }],
+    ])
+    .catch((e: Error) => log(`background summary failed: ${e.message}`));
+}
+
+/** Forget a project whose agent process died, so the next message starts a fresh one. */
+async function dropDeadAgent(session: VibeSession, reason: string): Promise<void> {
+  const cid = chatId!;
+  const dead = session;
+  if (current === dead) current = null;
+  await pool.stop(dead.cwd).catch(() => undefined);
+  const saved = state.get(cid);
+  if (saved.sessionId) state.patch(cid, { cwd: dead.cwd, sessionId: saved.sessionId });
+  log(`dropped dead agent in ${dead.cwd}: ${reason}`);
   await tg
     .sendMessage(
       cid,
-      `💀 <b>Agent process died</b>\n<i>${esc(reason)}</i>\nI dropped it. Send your message again and I will restart it` +
-        (dead ? ` in <b>${esc(path.basename(dead.cwd))}</b>` : '') +
-        '.',
+      `💀 <b>Agent process died</b>\n<i>${esc(reason)}</i>\nI dropped it. Send your message again and I will restart it in <b>${esc(
+        path.basename(dead.cwd),
+      )}</b>.`,
     )
     .catch(() => undefined);
 }
@@ -371,11 +424,32 @@ async function restoreLastProject(): Promise<void> {
   const saved = state.get(id);
   if (!saved.cwd || !fs.existsSync(saved.cwd)) return;
   const session = await pool.open(saved.cwd);
-  if (saved.sessionId) {
-    await session.resume(saved.sessionId).catch(() => undefined);
-  }
   current = session;
-  log(`restored ${saved.cwd}${saved.sessionId ? ` / ${saved.sessionId}` : ''}`);
+  await adoptProjectState(session);
+  log(`restored ${saved.cwd}${session.sessionId ? ` / ${session.sessionId}` : ''}`);
+}
+
+/**
+ * Re-attach a chat to a project that may still be running a turn: keep streaming it if it is
+ * live, resume the session it was on otherwise, and release the question it was holding.
+ */
+async function adoptProjectState(session: VibeSession): Promise<void> {
+  if (session.busy) {
+    session.resumeStreaming();
+    await session.flushHeldQuestion();
+    return;
+  }
+  if (!session.sessionId) {
+    const saved = state.get(chatId!);
+    // `sessionId` alone is what older state files carry: it belongs to `cwd`.
+    const remembered = saved.sessions?.[session.cwd] ?? (saved.cwd === session.cwd ? saved.sessionId : undefined);
+    if (remembered) await session.resume(remembered).catch((e: Error) => log(`could not resume ${remembered}: ${e.message}`));
+  }
+}
+
+/** Remember which session a project is on, so switching back lands in the same conversation. */
+function rememberSession(cid: number, session: VibeSession): void {
+  state.patch(cid, { cwd: session.cwd, sessionId: session.sessionId ?? undefined });
 }
 
 // ---------------------------------------------------------------- media
@@ -629,20 +703,20 @@ async function onCommand(cmd: string, arg: string) {
       return void (await newSessionHere());
 
     case '/stop': {
-      if (!current) return void (await tg.sendMessage(cid, '🛑 Nothing is running.'));
-      if (!current.isAlive()) return void (await dropDeadAgent(current.deadReason() ?? 'agent gone'));
-      if (!current.busy) {
-        current.stop();
-        return void (await tg.sendMessage(cid, '🛑 Nothing is running.'));
+      // `/stop all` and `/stop <project>` exist because a turn you cannot see is still a turn.
+      if (arg === 'all') return void (await stopTurns(cid, runningSessions()));
+      const named = arg ? runningSessions().filter((s) => path.basename(s.cwd) === arg) : [];
+      if (arg && !named.length) return void (await tg.sendMessage(cid, `🛑 Nothing running in <b>${esc(arg)}</b>.`));
+      if (!arg) {
+        if (!current) return void (await tg.sendMessage(cid, '🛑 Nothing is running.' + runningHint()));
+        if (!current.isAlive()) return void (await dropDeadAgent(current, current.deadReason() ?? 'agent gone'));
       }
-      await tg.sendMessage(cid, '🛑 Cancelling…');
-      const graceful = await current.forceStop();
-      if (!graceful) {
-        // The turn never let go: its process is gone, so drop it and let the next message restart.
-        if (current && current.isAlive()) await dropDeadAgent('turn ignored the cancel');
-        return void (await tg.sendMessage(cid, '💀 The stuck agent was killed. Send your message again to restart it.'));
+      const targets = named.length ? named : current?.busy ? [current] : [];
+      if (!targets.length) {
+        current?.stop();
+        return void (await tg.sendMessage(cid, '🛑 Nothing is running.' + runningHint()));
       }
-      return void (await tg.sendMessage(cid, '🛑 Cancelled.'));
+      return void (await stopTurns(cid, targets));
     }
 
     case '/status':
@@ -686,15 +760,56 @@ async function onCommand(cmd: string, arg: string) {
 }
 
 function statusText(): string {
-  if (!current) return 'No project open. /projects';
+  if (!current) return 'No project open. /projects' + runningHint();
+  const running = runningSessions();
+  const others = running.filter((s) => s !== current);
   return [
-    `<b>${esc(current.cwd)}</b>`,
+    `<b>${esc(current.cwd)}</b>${current.busy ? ' · ⏳ turn running' : ''}`,
     `trust ${esc(current.trust ?? 'unknown')}`,
     `session ${esc(current.sessionId ?? '—')}`,
     `model ${esc(current.value('model'))} · thinking ${esc(current.value('thinking'))}`,
     `mode ${esc(current.value('mode') || current.modes.current)} · agent ${esc(current.value('agent'))}`,
     `<i>${esc(current.contextLine())}</i>`,
+    ...(others.length ? ['', `<b>Background</b>${others.map(busyLine).join('')}`] : []),
   ].join('\n');
+}
+
+/** `\n⏳ name · tool · 12s` for a project whose turn is running in the background. */
+function busyLine(s: VibeSession): string {
+  const tool = s.runningTool();
+  return `\n⏳ <b>${esc(path.basename(s.cwd))}</b>${tool ? ` · <i>${esc(tool)}</i>` : ''}`;
+}
+
+/** Every live project with a turn still running, focused or not. */
+function runningSessions(): VibeSession[] {
+  return pool
+    .list()
+    .map((cwd) => pool.get(cwd))
+    .filter((s): s is VibeSession => !!s && s.busy);
+}
+
+/** One line naming the turns you cannot see, so /stop does not look like it did nothing. */
+function runningHint(): string {
+  const others = runningSessions().filter((s) => s !== current);
+  if (!others.length) return '';
+  return `\nElsewhere: ${others.map((s) => `<b>${esc(path.basename(s.cwd))}</b>`).join(', ')} — /stop all`;
+}
+
+async function stopTurns(cid: number, targets: VibeSession[]): Promise<void> {
+  if (!targets.length) return void (await tg.sendMessage(cid, '🛑 Nothing is running.'));
+  await tg.sendMessage(cid, `🛑 Cancelling ${targets.map((s) => `<b>${esc(path.basename(s.cwd))}</b>`).join(', ')}…`);
+  const results = await Promise.all(targets.map(async (s) => ({ s, graceful: await s.forceStop() })));
+  const stopped = results.filter((r) => r.graceful).map((r) => path.basename(r.s.cwd));
+  const stuck = results.filter((r) => !r.graceful);
+  const lines: string[] = [];
+  if (stopped.length) lines.push(`🛑 Cancelled: ${stopped.map((n) => `<b>${esc(n)}</b>`).join(', ')}`);
+  for (const r of stuck) {
+    if (r.s.isAlive()) await dropDeadAgent(r.s, 'turn ignored the cancel');
+  }
+  if (stuck.length) {
+    lines.push(`💀 Killed after ignoring the cancel: ${stuck.map((r) => `<b>${esc(path.basename(r.s.cwd))}</b>`).join(', ')}`);
+  }
+  await tg.sendMessage(cid, lines.join('\n'));
 }
 
 // ---------------------------------------------------------------- projects
@@ -722,7 +837,9 @@ async function projectMenu(page: number) {
     const key = registry.add(async () => {
       await attachProject(path.join(app.projectsRoot, dir), { ask: true });
     });
-    const mark = current?.cwd === path.join(app.projectsRoot, dir) ? '● ' : '📁 ';
+    const full = path.join(app.projectsRoot, dir);
+    // ● the project on screen, ⏳ a project still working somewhere else.
+    const mark = current?.cwd === full ? '● ' : pool.get(full)?.busy ? '⏳ ' : '📁 ';
     return [{ text: `${mark}${dir}${isGit(dir) ? ' ·git' : ''}`.slice(0, 60), callback_data: `cb:${key}:open` }];
   });
 
@@ -804,18 +921,36 @@ function insideRoot(p: string): boolean {
 
 async function attachProject(cwd: string, opts: { ask?: boolean; newSession?: boolean } = {}) {
   const cid = chatId!;
+  const previous = current;
   const session = await pool.open(cwd);
   current = session;
-  state.patch(cid, { cwd, sessionId: undefined });
+  state.patch(cid, { cwd });
+  // The project being left keeps working, silently: freeze its bubbles, keep the turn alive.
+  if (previous && previous !== session) await previous.goBackground();
   log(`project ${cwd}`);
 
   if (opts.newSession) return void (await newSessionHere());
+  // A turn may already be running here: re-attach to it instead of asking which session.
+  if (session.busy) {
+    await adoptProjectState(session);
+    const running = session.runningTool();
+    await tg.sendMessage(
+      cid,
+      `⏳ <b>${esc(path.basename(cwd))}</b> masih jalan${running ? ` · <i>${esc(running)}</i>` : ''}` +
+        '\nStreame dilanjutkan dari sini.',
+    );
+    return;
+  }
+  await adoptProjectState(session);
   if (session.sessionId && !opts.ask) {
+    rememberSession(cid, session);
     await tg.sendMessage(cid, `Project <b>${esc(path.basename(cwd))}</b> · session <code>${esc(session.sessionId)}</code>`);
+    await session.flushHeldQuestion();
     return void (await trustPrompt(session));
   }
   if (session.sessionId) {
     // Already had a live session in this project: offer it as the default.
+    rememberSession(cid, session);
     await tg.sendMessage(cid, `Project <b>${esc(path.basename(cwd))}</b> is already open.`, [
       [
         {
@@ -841,7 +976,14 @@ async function sessionMenu(cwd: string | null | undefined, page: number) {
     return;
   }
 
-  const lister = current ?? (await pool.temporary(scope ?? app.projectsRoot));
+  // A session running a turn cannot answer `session/list` cleanly: ask through a throwaway
+  // process instead, so browsing never disturbs a turn that is still working.
+  let temporary: VibeSession | null = null;
+  let lister = current;
+  if (!lister || lister.busy) {
+    temporary = await pool.temporary(scope ?? app.projectsRoot);
+    lister = temporary;
+  }
   let sessions: SessionSummary[] = [];
   try {
     sessions = await lister.listSessions(scope);
@@ -851,7 +993,7 @@ async function sessionMenu(cwd: string | null | undefined, page: number) {
     await tg.sendMessage(cid, `⚠️ could not list sessions: ${esc(e.message)}`);
     return;
   } finally {
-    if (!current) lister.kill();
+    temporary?.kill();
   }
 
   sessions.sort((a, b) => String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')));
@@ -861,6 +1003,9 @@ async function sessionMenu(cwd: string | null | undefined, page: number) {
 
   const rows: Keyboard = [];
   const newKey = registry.add(async () => {
+    // The new session belongs to the project the menu was built for, not to whatever is on
+    // screen right now.
+    if (scope && current?.cwd !== scope) return void (await attachProject(scope, { newSession: true }));
     if (!current) current = await pool.open(scope!);
     await newSessionHere();
   });
@@ -893,9 +1038,20 @@ async function openSession(s: SessionSummary) {
   if (!cwd) return void (await tg.sendMessage(cid, 'This session has no directory.'));
 
   const notice = await tg.sendMessage(cid, `⏳ restoring <i>${esc(s.title ?? s.sessionId)}</i>…`);
+  const previous = current;
   const session = current?.cwd === cwd ? current : await pool.open(cwd);
+  // A turn is running in this project: go back to it rather than yanking the session away.
+  if (session.busy) {
+    current = session;
+    state.patch(cid, { cwd });
+    if (previous && previous !== session) await previous.goBackground();
+    await tg.editMarkup(cid, notice, undefined, `<i>a turn is still running</i>`);
+    await adoptProjectState(session);
+    return;
+  }
   const resumed = await session.resume(s.sessionId);
   current = session;
+  if (previous && previous !== session) await previous.goBackground();
   state.patch(cid, { cwd, sessionId: s.sessionId });
   await tg.editMarkup(cid, notice, undefined, `<i>restored</i>`);
   await postRecap(resumed, s);
@@ -920,7 +1076,7 @@ async function postRecap(replay: Replay, info: SessionSummary) {
   const body = tail.map((m) => {
     const who = m.role === 'user' ? '🧑' : '🤖';
     const text = m.text.length > 400 ? m.text.slice(0, 400) + '…' : m.text;
-    return `${who} ${esc(text)}`;
+    return `${who} ${renderMarkdownish(text)}`;
   });
   await tg.sendMessage(cid, [...head, '', ...body].join('\n'));
 }
@@ -932,7 +1088,7 @@ async function newSessionHere() {
   if (app.startModel) await current.setConfig('model', app.startModel).catch(() => undefined);
   if (app.startThinking) await current.setConfig('thinking', app.startThinking).catch(() => undefined);
   if (app.startMode) await current.setMode(app.startMode).catch(() => undefined);
-  state.patch(cid, { cwd: current.cwd, sessionId: current.sessionId ?? undefined });
+  rememberSession(cid, current);
   await tg.sendMessage(cid, `🆕 New session in <b>${esc(path.basename(current.cwd))}</b>\n<i>${esc(current.contextLine())}</i>`);
   await refreshGauge();
   await trustPrompt(current);

@@ -44,7 +44,32 @@ the top — you are never dropped into a 200-message context by accident. Openin
 replays its whole history internally and posts only a short recap (last `RESUME_TAIL` messages).
 
 Each project keeps its own agent process (model, mode, thinking are per process). `MAX_PROJECTS`
-caps how many stay live; `IDLE_TIMEOUT_MIN` stops the rest.
+caps how many stay live; `IDLE_TIMEOUT_MIN` stops the rest. A running turn is never evicted to
+make room: only idle projects are.
+
+### One screen, many turns
+
+Several projects can work at the same time; only the one you are looking at writes into the chat.
+
+- **Only the focused project streams.** Its tool lines and answer bubbles are the only live
+  output. The `📊` gauge and `typing…` belong to it too.
+- **Switching away silences the turn, it does not stop it.** The old bubbles are frozen with
+  `⏸ pindah ke background — ringkasan menyusul`, and the agent keeps working.
+- **Coming back resumes the stream.** Opening a project whose turn is still running prints one
+  status line (the running tool and its timer) and continues in the same bubbles — no duplicate
+  messages.
+- **A finished background turn reports once.** One message: project name, the head of the answer,
+  the gauge, and a `↩ Buka <project>` button. The full reply is in the session when you open it.
+- **Only blocking questions break through.** Approvals always arrive, tagged `· <project>`,
+  because the turn is stuck until you press. Agent questions are held and posted the moment you
+  open that project.
+- **Files from a background turn are not sent.** They stay on disk; `/send` or opening the
+  project is the way to get them.
+- **`/stop` knows about turns you cannot see.** `/stop` cancels the focused one, `/stop <project>`
+  a named one, `/stop all` everything; `/status` lists what is still running. `⏳` in
+  `/projects` marks a project working in the background.
+- **Each project remembers its own session**, so switching back lands in the same conversation
+  instead of a menu.
 
 ## Features (the deliberate minimum)
 
@@ -52,19 +77,20 @@ caps how many stay live; `IDLE_TIMEOUT_MIN` stops the rest.
 |---|---|
 | Prompt from phone | any text message → `session/prompt` |
 | Live streaming | assistant text + tool-call lines in one message, edited as it runs |
+| Answer formatting | markdown is rendered into Telegram HTML: code fences and tables as `<pre>` (Telegram has no tables, so a table becomes a monospace grid, width-budgeted for a phone), inline `` `code` ``, `**bold**`, `*italic*`, `~~strike~~`, `[links](url)` (http/https/tg/mailto only), `## headings`, `- bullets` and `- [x]` checkboxes, `> quotes`, `---` rules. Used for answers, background summaries and session recaps |
 | **Voice in** | a voice note is decoded with `ffmpeg`, transcribed by Voxtral (`/v1/audio/transcriptions`), echoed as `🎙 …` and run as a normal prompt (≤ `STT_MAX_SEC`, default 300s) |
 | **Images in** | send a photo or an image document → it reaches the model as an `image` block (png/jpeg/gif/webp, ≤ 10 MB, ≤ 8 per message) |
 | **Files in** | any document/video is saved to `<project>/.telegram/inbox/` (ignored through `.git/info/exclude`); text files ≤ 128 kB are embedded in the prompt, everything else is linked by path |
 | **Files out** | `send_file` — a real MCP tool the agent calls itself (`src/mcp.ts`, injected through `mcpServers`, `AGENT_SEND`) — plus `/send <path>` and auto-send of the files it wrote (`AUTO_SEND`, max 3 files/20 MB per turn, deduped, never the inbox or `.git`) |
 | **Waiting states** | your message gets an 👀 reaction, the chat header shows `typing…`, and every running tool carries a seconds counter (`▸ run tests · 12s`) so a slow call never looks hung |
 | **Approve tools** | `session/request_permission` → inline buttons (allow once / this folder / always / deny / cancel) |
-| Answer agent questions | ACP elicitation → inline buttons, or free text as the next message |
+| Answer agent questions | ACP elicitation → inline buttons, and `✏️ Answer it myself` on every question (typed answer, one at a time; multi-select takes comma-separated values) |
 | **Switch model** | `/model` |
 | **Switch approval mode** | `/mode` (ask · accept-edits · smart-approve · auto-approve) |
 | **Switch reasoning** | `/thinking` |
 | **Plan mode** | `/plan` — swaps to the read-only agent profile (`plan-readonly`) |
 | **Context gauge** | on the `📊` button, self-updating; `/context` and the footer of every answer print the same numbers |
-| New conversation / cancel | `/new`, `/stop` |
+| New conversation / cancel | `/new`, `/stop` · `/stop all` · `/stop <project>` |
 | Projects | `/projects`, `/cd` — folders inside `PROJECTS_ROOT` only |
 | Sessions | `/sessions [all]`, resume with recap |
 
@@ -167,6 +193,8 @@ node scripts/smoke-stt.ts         # voice → text against Voxtral (speech synth
 node scripts/smoke-attach.ts      # image + embedded resource blocks against a real agent (1 call)
 node scripts/smoke-question.ts    # multi-question wizard, multi-select, free text, cancel (offline)
 node scripts/smoke-flush.ts       # 429 backoff, no duplicate live message (offline)
+node scripts/smoke-background.ts  # background turns, resume, held question, eviction (offline)
+node scripts/smoke-format.ts      # answer formatting: tables, inline code, bold, headings (offline)
 ```
 
 ## ACP surface Vibe actually offers (verified against `vibe-acp` 3.1.5)

@@ -7,6 +7,8 @@ export type ChatState = {
   cwd?: string;
   sessionId?: string;
   recent: string[];
+  /** The session each project was last on, so switching back is instant instead of a menu. */
+  sessions?: Record<string, string>;
   /** True once the user ran /menu off, so a restart does not bring it back. */
   menuHidden?: boolean;
   /** `/autosend off` sets this to false; unset means "use the config default". */
@@ -42,6 +44,9 @@ export class StateStore {
     const next: ChatState = { ...current, ...patch };
     if (patch.cwd) {
       next.recent = [patch.cwd, ...(current.recent ?? []).filter((p) => p !== patch.cwd)].slice(0, 5);
+    }
+    if (patch.sessionId) {
+      next.sessions = { ...(current.sessions ?? {}), ...(next.cwd ? { [next.cwd]: patch.sessionId } : {}) };
     }
     this.data.chats[key] = next;
     this.save();

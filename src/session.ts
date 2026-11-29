@@ -1,4 +1,5 @@
 // One Vibe session (one `vibe-acp` process) driven from one Telegram chat.
+import path from 'node:path';
 import { Acp, type ElicitationRequest, type PermissionRequest, type SessionUpdate } from './acp.ts';
 import { esc } from './telegram.ts';
 import type { Keyboard } from './telegram.ts';
@@ -80,6 +81,11 @@ export type SessionPorts = {
   streamIntervalMs: number;
   /** MCP servers to give the session, e.g. the bot's own `send_file` tool. */
   mcpServers?: (cwd: string) => Record<string, unknown>[];
+  /**
+   * True while the chat is looking at this project. Only one project is on screen; a turn that
+   * runs in another one streams nowhere and reports back with a summary when it is done.
+   */
+  focused?: () => boolean;
 };
 
 export class VibeSession {
@@ -113,6 +119,12 @@ export class VibeSession {
   private touchedFiles = new Map<string, number>();
   private replaying = false;
   private replayBuffer: Replay | null = null;
+  /** True while the turn runs in the background: nothing is streamed into the chat. */
+  private muted = false;
+  /** True once this turn spent time in the background, so main.ts knows to post a summary. */
+  wasBackgrounded = false;
+  /** A question the agent asked while the project was not on screen, posted when it is opened. */
+  private heldQuestion: { show: () => Promise<void> } | null = null;
 
   private bin: string;
   cwd: string;
@@ -311,6 +323,10 @@ export class VibeSession {
     this.touchedFiles.clear();
     this.activityId = null;
     this.answerId = null;
+    this.wasBackgrounded = false;
+    this.heldQuestion = null;
+    // A new turn starts wherever the chat looks; the first flush re-establishes the state.
+    this.muted = false;
     try {
       await this.acp.prompt(this.sessionId, promptBlocks(promptInput));
       // Nothing is running any more: freeze the counters before the final render.
@@ -329,6 +345,57 @@ export class VibeSession {
       this.activityId = null;
       this.answerId = null;
     }
+  }
+
+  /** True while this project is the one the chat shows. */
+  isFocused(): boolean {
+    return this.ports.focused?.() ?? true;
+  }
+
+  /** The reply so far, plain text, used for the summary of a background turn. */
+  answerText(): string {
+    return this.draft.trim();
+  }
+
+  /** The tool that is running right now, for the one-line status of a background project. */
+  runningTool(): string | null {
+    const running = this.tools.filter((t) => t.endedAt === undefined);
+    if (!running.length) return null;
+    const t = running[running.length - 1]!;
+    const secs = Math.round((Date.now() - t.startedAt) / 1000);
+    return `${t.title} · ${secs}s`;
+  }
+
+  /**
+   * The chat moved to another project: freeze what is on screen and stop streaming. The turn
+   * keeps running; main.ts posts a summary when it ends.
+   */
+  async goBackground(): Promise<void> {
+    if (this.muted || !this.busy) return;
+    this.muted = true;
+    this.wasBackgrounded = true;
+    await this.pauseBubbles();
+  }
+
+  /** The chat came back: stream again into the same bubbles, no duplicate messages. */
+  resumeStreaming(): void {
+    if (!this.busy || !this.muted) return;
+    this.muted = false;
+    this.lastFlush = 0;
+    this.scheduleFlush(0);
+  }
+
+  /** Post the question the agent asked while this project was off screen. */
+  async flushHeldQuestion(): Promise<void> {
+    const held = this.heldQuestion;
+    if (!held) return;
+    this.heldQuestion = null;
+    await held.show();
+  }
+
+  /** True when a question is waiting for this project to be opened. */
+  hasHeldQuestion(): boolean {
+    return this.heldQuestion !== null;
   }
 
   stop(): void {
@@ -482,6 +549,12 @@ export class VibeSession {
   }
 
   private async flush(final: boolean) {
+    // The chat is looking at another project: a background turn streams nothing. The first time
+    // it happens the bubbles are frozen with a note, so they never look like live output.
+    if (this.muted || !this.isFocused()) {
+      if (!this.muted) await this.goBackground();
+      return;
+    }
     // Telegram asked us to wait: stay quiet until it says so, instead of hammering it and
     // extending its own rate limit forever.
     if (Date.now() < this.sendBlockedUntil) return;
@@ -491,6 +564,19 @@ export class VibeSession {
     if (Date.now() < this.sendBlockedUntil) return;
     const answer = await this.write('answer', this.renderAnswer());
     if (activity && answer) this.flushFails = 0;
+  }
+
+  /** One last edit marking the bubbles as frozen, before the turn goes quiet. */
+  private async pauseBubbles(): Promise<void> {
+    const note = '<i>⏸ pindah ke background — ringkasan menyusul</i>';
+    const activity = this.renderActivity();
+    const answer = this.renderAnswer();
+    if (activity && this.activityId !== null) {
+      await this.ports.edit(this.activityId, `${activity}\n\n${note}`).catch(() => {});
+    }
+    if (answer && this.answerId !== null) {
+      await this.ports.edit(this.answerId, `${answer}\n\n<i>──────────</i>\n${note}`).catch(() => {});
+    }
   }
 
   /**
@@ -567,6 +653,7 @@ export class VibeSession {
   }
 
   private async footer() {
+    if (this.muted || !this.isFocused()) return;
     const ctx = this.contextLine();
     if (!ctx) return;
     const answer = this.renderAnswer();
@@ -600,7 +687,9 @@ export class VibeSession {
     const own = req.options.find((o) => o.kind === 'allow_once');
     if (own && title.startsWith(OWN_TOOL_PREFIX)) return { outcome: { outcome: 'selected', optionId: own.optionId } };
     const input = req.toolCall?.rawInput ? previewJson(req.toolCall.rawInput) : '';
-    const lines = [`🔐 <b>Approval needed</b>`, `<b>${esc(title)}</b>`];
+    // Always name the project: with several turns live, the button must say which one it unblocks.
+    const project = `<i>· ${esc(path.basename(this.cwd))}</i>`;
+    const lines = [`🔐 <b>Approval needed</b> ${project}`, `<b>${esc(title)}</b>`];
     if (input) lines.push(`<pre>${esc(input)}</pre>`);
 
     const messageId = await this.ports.send(lines.join('\n'));
@@ -673,6 +762,7 @@ export class VibeSession {
         settled = true;
         this.cancelPending = null;
         this.pendingTextKey = null;
+        this.heldQuestion = null;
         if (mark) await closeStep(mark);
         resolve(result);
       };
@@ -692,6 +782,14 @@ export class VibeSession {
 
       const render = async () => {
         if (settled) return;
+        // Asked while another project is on screen: hold it, main.ts posts it as soon as this
+        // project is opened. Unlike an approval, a question has no countdown on the user's side.
+        if (!this.isFocused()) {
+          this.pendingTextKey = null;
+          this.heldQuestion = { show: render };
+          return;
+        }
+        this.heldQuestion = null;
         // Only the question on screen may own the next free-text message.
         this.pendingTextKey = null;
         const key = keys[index]!;
@@ -710,6 +808,8 @@ export class VibeSession {
               await render();
               return;
             }
+            // A chip supersedes a pending "answer it myself": the next message is not an answer.
+            this.pendingTextKey = null;
             answers[key] = opt.value;
             await advance(`✓ <b>${esc(opt.label)}</b>`);
           }, isMulti);
@@ -719,12 +819,38 @@ export class VibeSession {
         if (isMulti) {
           const done = this.registry.add(async () => {
             if (settled) return;
+            this.pendingTextKey = null;
             const picked = [...(selected[key] ?? [])];
             answers[key] = picked;
             const labels = picked.map((v) => options.find((o) => o.value === v)?.label ?? v);
             await advance(picked.length ? `✓ <b>${esc(labels.join(', '))}</b>` : '✓ <i>none</i>');
           });
           rows.push([{ text: '✅ Done with this question', callback_data: `cb:${done}:go` }]);
+        }
+
+        if (options.length) {
+          // The offered chips are a shortcut, not a cage: the answer the agent needs is often
+          // none of them, and the only way to give it is to type it.
+          const custom = this.registry.add(async () => {
+            if (settled) return;
+            this.pendingTextKey = this.registry.add(async (arg: string) => {
+              if (settled) return;
+              const value = arg.trim();
+              if (!value) return;
+              answers[key] = isMulti ? value.split(',').map((s) => s.trim()).filter(Boolean) : value;
+              await advance(`✓ <b>${esc(value)}</b>`);
+            });
+            const title = p.title || key;
+            await this.ports.send(
+              [
+                `✏️ <i>Type your answer for</i> <b>${esc(title)}</b>`,
+                isMulti
+                  ? '<i>Separate several with commas. It replaces what you picked.</i>'
+                  : '<i>The next message goes to this question, not to the agent.</i>',
+              ].join('\n'),
+            );
+          });
+          rows.push([{ text: '✏️ Answer it myself', callback_data: `cb:${custom}:custom` }]);
         }
 
         if (!options.length) {
@@ -785,6 +911,7 @@ export class VibeSession {
     this.cancelPending?.();
     this.cancelPending = null;
     this.pendingTextKey = null;
+    this.heldQuestion = null;
   }
 }
 
@@ -836,7 +963,12 @@ function previewJson(value: unknown): string {
 }
 
 /** Escapes text and turns ``` fences into <pre> blocks. No other markdown. */
-function renderMarkdownish(text: string): string {
+/**
+ * Escapes text and renders the small markdown subset Vibe writes. Telegram's HTML parse mode has
+ * no tables, no bold-from-`**`, no headings: everything has to arrive as tags, and a table has to
+ * become an aligned monospace block.
+ */
+export function renderMarkdownish(text: string): string {
   const segments = text.split('```');
   return segments
     .map((seg, i) => {
@@ -844,7 +976,127 @@ function renderMarkdownish(text: string): string {
         const body = seg.replace(/^[a-zA-Z0-9-]*\n/, '');
         return `<pre>${esc(body)}</pre>`;
       }
-      return esc(seg);
+      return renderProse(seg);
     })
     .join('');
+}
+
+/** Line by line, so a table or a quote can become one block instead of a wall of raw markdown. */
+function renderProse(text: string): string {
+  const lines = text.split('\n');
+  const out: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const table = readTable(lines, i);
+    if (table) {
+      out.push(renderTable(table.rows));
+      i = table.end - 1;
+      continue;
+    }
+    // Consecutive `>` lines are one quote, not one quote per line.
+    if (/^\s*>/.test(lines[i]!)) {
+      const quote: string[] = [];
+      let j = i;
+      for (; j < lines.length && /^\s*>/.test(lines[j]!); j++) {
+        quote.push(lines[j]!.replace(/^\s*>\s?/, ''));
+      }
+      out.push(`<blockquote>${quote.map(renderLine).join('\n')}</blockquote>`);
+      i = j - 1;
+      continue;
+    }
+    out.push(renderLine(lines[i]!));
+  }
+  return out.join('\n');
+}
+
+/** One line of prose: heading, rule, bullet, or plain text with inline formatting. */
+function renderLine(line: string): string {
+  const heading = /^#{1,6}\s+(.*)$/.exec(line);
+  if (heading) return `<b>${renderInline(heading[1]!)}</b>`;
+  if (/^\s*([-*_])\1{2,}\s*$/.test(line)) return '<i>──────────</i>';
+  const bullet = /^(\s*)[-*+]\s+(.*)$/.exec(line);
+  if (bullet) {
+    const depth = Math.min(2, Math.floor(bullet[1]!.length / 2));
+    const ind = '  '.repeat(depth);
+    const box = /^\[([ xX])\]\s+(.*)$/.exec(bullet[2]!);
+    if (box) return `${ind}${box[1] === ' ' ? '☐' : '☑'} ${renderInline(box[2]!)}`;
+    return `${ind}${['•', '◦', '▪'][depth]} ${renderInline(bullet[2]!)}`;
+  }
+  return renderInline(line);
+}
+
+/** Escaped prose, then the inline markers Telegram only shows as tags. */
+function renderInline(text: string): string {
+  return inlineOnEscaped(esc(text));
+}
+
+function inlineOnEscaped(html: string): string {
+  let out = html.replace(
+    /\[([^\]\n]+)\]\((https?:\/\/[^)\s]+|tg:\/\/[^)\s]+|mailto:[^)\s]+)\)/g,
+    (_m, label: string, url: string) =>
+      `<a href="${url.replace(/"/g, '&quot;')}">${inlineOnEscaped(label)}</a>`,
+  );
+  out = out.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+  out = out.replace(/~~([^~\n]+)~~/g, '<s>$1</s>');
+  out = out.replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
+  out = out.replace(/__([^_\n]+)__/g, '<b>$1</b>');
+  // Single markers stay text when they sit inside a word or around a space, so `snake_case` and
+  // `2 * 3` do not come out italic.
+  out = out.replace(/(?<![\w*])\*([^*\s][^*\n]*)\*(?![\w*])/g, '<i>$1</i>');
+  out = out.replace(/(?<![\w_])_([^_\s][^_\n]*)_(?![\w_])/g, '<i>$1</i>');
+  return out;
+}
+
+type Table = { rows: string[][]; end: number };
+
+/** A table is a pipe row followed by a `|---|:--:|` separator. */
+function readTable(lines: string[], start: number): Table | null {
+  if (start + 1 >= lines.length) return null;
+  const head = lines[start]!;
+  const sep = lines[start + 1]!;
+  if (!head.includes('|') || !sep.includes('-')) return null;
+  if (!/^\s*\|?[\s:|-]*-[\s:|-]*\|?\s*$/.test(sep)) return null;
+
+  const rows: string[][] = [tableCells(head)];
+  let i = start + 2;
+  for (; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (!line.trim() || !line.includes('|')) break;
+    rows.push(tableCells(line));
+  }
+  return { rows, end: i };
+}
+
+function tableCells(line: string): string[] {
+  return line
+    .trim()
+    .replace(/^\|/, '')
+    .replace(/\|$/, '')
+    .split('|')
+    .map((c) => c.trim());
+}
+
+/**
+ * A table as Telegram can show it: monospace, columns padded to the widest cell. Width is budgeted
+ * so the block still fits a phone screen — columns shrink and long cells lose their tail rather
+ * than the whole grid turning into wrapped noise.
+ */
+function renderTable(rows: string[][]): string {
+  const MAX_WIDTH = 44;
+  const MIN_COLUMN = 8;
+  const [head = [], ...body] = rows;
+  const cols = Math.max(head.length, ...body.map((r) => r.length));
+  const width = new Array<number>(cols).fill(0);
+  for (const row of [head, ...body]) {
+    for (let c = 0; c < cols; c++) width[c] = Math.max(width[c]!, Math.min(24, (row[c] ?? '').length));
+  }
+  const total = () => width.reduce((sum, w) => sum + w, 0) + 3 * (cols - 1);
+  while (total() > MAX_WIDTH) {
+    const widest = width.indexOf(Math.max(...width));
+    if (width[widest]! <= MIN_COLUMN) break;
+    width[widest] = width[widest]! - 1;
+  }
+  const pad = (value: string, w: number) => (value.length > w ? `${value.slice(0, w - 1)}…` : value.padEnd(w));
+  const row = (cells: string[]) => cells.map((v, c) => pad(v ?? '', width[c]!)).join(' │ ').trimEnd();
+  const rule = width.map((w) => '─'.repeat(w)).join('─┼─');
+  return `<pre>${esc([row(head), rule, ...body.map(row)].join('\n'))}</pre>`;
 }

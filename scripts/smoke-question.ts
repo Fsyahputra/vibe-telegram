@@ -89,7 +89,8 @@ const reset = () => {
   assert.match(last().text, /Which database/, 'first question is shown');
   assert.match(last().text, /1\/3/, 'progress is shown');
   assert.doesNotMatch(last().text, /deploy target|migrations/, 'later questions are not shown yet');
-  assert.equal(labels(), 'PostgreSQL | SQLite', 'only q1 options are on screen');
+  assert.match(labels(), /^PostgreSQL \| SQLite/, 'only q1 options are on screen');
+  assert.match(labels(), /Answer it myself/, 'and a way out of the options');
 
   await tap('SQLite'); // q1
   assert.equal(bubbles.length, 2, 'q2 arrives as a new bubble, not an edit of q1');
@@ -98,7 +99,7 @@ const reset = () => {
   assert.match(last().text, /Which deploy target/, 'q2 is the new bubble');
   assert.match(last().text, /2\/3/);
   assert.doesNotMatch(last().text, /migrations/, 'q3 still hidden');
-  assert.equal(labels(), 'Fly.io | VPS', 'only q2 options are on screen');
+  assert.match(labels(), /^Fly\.io \| VPS/, 'only q2 options are on screen');
 
   await tap('Fly.io'); // q2
   assert.equal(bubbles.length, 3);
@@ -155,12 +156,28 @@ const reset = () => {
   console.log('ok: free-text answer advances to the end');
 }
 
-// ---------------------------------------------------------------- 4. /stop settles an open question
+// ---------------------------------------------------------------- 4. typed answer to a question with options
+{
+  reset();
+  const answer = elicit({ properties: { q1: { title: 'Which runtime?', enum: ['node', 'deno'] } } });
+  await new Promise((r) => setTimeout(r, 10));
+  await tap('Answer it myself');
+  assert.match(last().text, /Type your answer for Which runtime/, 'the bot asks for the text');
+  assert.ok(session.pendingTextKey, 'the next message belongs to this question');
+  const key = session.pendingTextKey!;
+  await registry.dispatch(key, 'bun');
+  assert.deepEqual(await answer, { action: 'accept', content: { q1: 'bun' } });
+  assert.equal(session.pendingTextKey, null, 'the free-text slot is released');
+  assert.match(bubbles[0]!.text, /✓ bun/, 'the question bubble keeps the typed answer');
+  console.log('ok: a question with options accepts a typed answer');
+}
+
+// ---------------------------------------------------------------- 5. /stop settles an open question
 {
   reset();
   const answer = elicit({ properties: { q1: { title: 'Pick', enum: ['a', 'b'] } } });
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(labels(), 'a | b', 'enum options are offered');
+  assert.match(labels(), /^a \| b/, 'enum options are offered');
   session.cancelInteraction();
   assert.deepEqual(await answer, { action: 'cancel' }, 'cancel settles the promise instead of hanging');
   assert.equal(last().buttons.length, 0, 'the open bubble stops accepting answers');
@@ -168,7 +185,7 @@ const reset = () => {
   console.log('ok: cancelInteraction never leaves a question open');
 }
 
-// ---------------------------------------------------------------- 5. empty schema
+// ---------------------------------------------------------------- 6. empty schema
 {
   reset();
   assert.deepEqual(await elicit({ properties: {} }), { action: 'accept', content: {} });

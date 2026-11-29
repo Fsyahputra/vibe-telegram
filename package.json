@@ -13,6 +13,8 @@
     "typecheck": "tsc --noEmit",
     "smoke:question": "node scripts/smoke-question.ts",
     "smoke:flush": "node scripts/smoke-flush.ts",
+    "smoke:background": "node scripts/smoke-background.ts",
+    "smoke:format": "node scripts/smoke-format.ts",
     "start:forever": "bash scripts/supervise.sh"
   },
   "devDependencies": {

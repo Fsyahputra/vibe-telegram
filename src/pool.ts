@@ -9,7 +9,7 @@ export class ProjectPool {
   private entries = new Map<string, Entry>();
   private timer: ReturnType<typeof setInterval> | null = null;
 
-  private ports: SessionPorts;
+  private ports: (cwd: string) => SessionPorts;
   private registry: CallbackRegistry;
   private log: (line: string) => void;
   private bin: string;
@@ -18,7 +18,7 @@ export class ProjectPool {
 
   constructor(opts: {
     bin: string;
-    ports: SessionPorts;
+    ports: (cwd: string) => SessionPorts;
     registry: CallbackRegistry;
     log: (line: string) => void;
     maxProjects: number;
@@ -56,7 +56,7 @@ export class ProjectPool {
       this.log(`agent for ${cwd} is gone (${existing.session.deadReason()}); restarting it`);
       this.entries.delete(cwd);
     }
-    const session = new VibeSession(this.bin, cwd, this.ports, this.registry, this.log);
+    const session = new VibeSession(this.bin, cwd, this.ports(cwd), this.registry, this.log);
     await session.connect();
     this.entries.set(cwd, { session, usedAt: Date.now() });
     if (previousId) {
@@ -77,7 +77,7 @@ export class ProjectPool {
 
   /** A throwaway connection, for listing sessions when no project is open. */
   async temporary(cwd: string): Promise<VibeSession> {
-    const session = new VibeSession(this.bin, cwd, this.ports, this.registry, this.log);
+    const session = new VibeSession(this.bin, cwd, this.ports(cwd), this.registry, this.log);
     await session.connect();
     return session;
   }
@@ -111,10 +111,15 @@ export class ProjectPool {
   }
 
   private async enforceLimit(keep: string) {
-    const sorted = [...this.entries.entries()].sort((a, b) => a[1].usedAt - b[1].usedAt);
-    while (sorted.length > this.maxProjects) {
-      const [cwd, entry] = sorted.shift()!;
-      if (cwd === keep || entry.session.busy) continue;
+    // Only idle projects are candidates: a turn that is still running must never be killed for
+    // the sake of a limit. Picking the victim afresh each round is what keeps the count honest —
+    // skipping the oldest entry used to end the loop without evicting anything.
+    while (this.entries.size > this.maxProjects) {
+      const victim = [...this.entries.entries()]
+        .filter(([cwd, entry]) => cwd !== keep && !entry.session.busy)
+        .sort((a, b) => a[1].usedAt - b[1].usedAt)[0];
+      if (!victim) return;
+      const [cwd, entry] = victim;
       await entry.session.killAndWait();
       this.entries.delete(cwd);
       this.log(`evicted project ${cwd} (limit ${this.maxProjects})`);
